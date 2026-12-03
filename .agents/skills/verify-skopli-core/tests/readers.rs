@@ -161,12 +161,7 @@ totality_tests! {
 /// Silent drops the check finds in the product today. Each entry pins a
 /// reader, a cell path suffix and the mutation; the check fails when one of
 /// them stops reproducing so the list cannot outlive its fix.
-const KNOWN_SILENT_DROPS: &[(&str, &str, &str)] = &[
-    ("amp", "usageLedger.events.1.tokens.input", "text"),
-    ("amp", "usageLedger.events.1.tokens.output", "text"),
-    ("grok", "ctx.prompt_tokens", "text"),
-    ("grok", "ctx.completion_tokens", "text"),
-];
+const KNOWN_SILENT_DROPS: &[(&str, &str, &str)] = &[];
 
 /// Token cells a reader reads around on purpose, each with the reason the
 /// reader's own documentation gives. A cell matches when its harness is the
