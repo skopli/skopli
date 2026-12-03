@@ -190,12 +190,21 @@ pub fn read_amp(root: &Path) -> ReaderResult {
                 None,
                 entry.get("model").and_then(as_string),
             );
-            if let Some(mut record) = record {
-                if let Some(ts) = entry.get("timestamp").and_then(as_string) {
-                    record.event.timestamp = ts;
+            let mut record = match record {
+                Some(r) => r,
+                None => {
+                    let location = format!("{file}:usageLedger.events:{index}");
+                    skipped.push(location.clone());
+                    warnings.push(ReaderWarning {
+                        message: format!("skipping malformed amp usage ledger entry {location}\n"),
+                    });
+                    continue;
                 }
-                ledger_records.push(record);
+            };
+            if let Some(ts) = entry.get("timestamp").and_then(as_string) {
+                record.event.timestamp = ts;
             }
+            ledger_records.push(record);
         }
 
         let mut consumed: std::collections::HashSet<usize> = std::collections::HashSet::new();

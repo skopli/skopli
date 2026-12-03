@@ -537,7 +537,14 @@ fn read_unified_log(
         let completion = ctx.get("completion_tokens").and_then(finite_number);
         let (prompt, completion) = match (prompt, completion) {
             (Some(p), Some(c)) if p >= 0.0 && c >= 0.0 => (p, c),
-            _ => continue,
+            _ => {
+                let location = format!("{file}:{}", index + 1);
+                skipped.push(location.clone());
+                warnings.push(ReaderWarning {
+                    message: format!("skipping malformed grok inference record {location}\n"),
+                });
+                continue;
+            }
         };
         let cached_raw = ctx
             .get("cached_prompt_tokens")
