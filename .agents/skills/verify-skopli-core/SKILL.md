@@ -189,8 +189,7 @@ Which input record each event comes from is pinned by the golden corpus (`expect
 
 ### Findings
 
-The check previously found four silent drops in the product: malformed amp usage-ledger token cells and malformed grok unified inference token cells vanished with no diagnostic.
-Those drops are fixed, and `KNOWN_SILENT_DROPS` is empty.
+The check finds no silent drops in the product today, and `KNOWN_SILENT_DROPS` is empty.
 Every live cell in the corpus either keeps its record or loses it with a diagnostic under the same mutation.
 
 ### Broken variants

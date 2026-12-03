@@ -171,7 +171,12 @@ pub fn read_amp(root: &Path) -> ReaderResult {
 
         let mut ledger_records: Vec<AmpRecord> = Vec::new();
         for (index, entry) in ledger.iter().enumerate() {
+            let location = format!("{file}:usageLedger.events.{}", index + 1);
             if !is_record(entry) || !entry.get("tokens").map(is_record).unwrap_or(false) {
+                skipped.push(location.clone());
+                warnings.push(ReaderWarning {
+                    message: format!("skipping malformed amp usage ledger entry {location}\n"),
+                });
                 continue;
             }
             let ledger_msg_id = entry
@@ -193,7 +198,6 @@ pub fn read_amp(root: &Path) -> ReaderResult {
             let mut record = match record {
                 Some(r) => r,
                 None => {
-                    let location = format!("{file}:usageLedger.events:{index}");
                     skipped.push(location.clone());
                     warnings.push(ReaderWarning {
                         message: format!("skipping malformed amp usage ledger entry {location}\n"),
@@ -318,5 +322,36 @@ pub fn read_amp(root: &Path) -> ReaderResult {
         events,
         skipped,
         warnings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::read_amp;
+    use crate::readers::shared::scratch_dir;
+
+    #[test]
+    fn malformed_ledger_entries_are_skipped_with_diagnostics() {
+        let dir = scratch_dir("amp-malformed-ledger");
+        let thread = r#"{"id":"s","created":1,"messages":[],"usageLedger":{"events":[{"id":"bad-container","timestamp":"2026-01-01T00:00:00.000Z","model":"m","tokens":null},{"id":"bad-cell","timestamp":"2026-01-01T00:00:01.000Z","model":"m","tokens":{"inputTokens":"oops","outputTokens":5}}]}}"#;
+        fs::write(dir.join("T-one.json"), thread).unwrap();
+        let file = dir.join("T-one.json").to_string_lossy().into_owned();
+        let result = read_amp(&dir);
+        assert!(result.events.is_empty());
+        let locations = vec![
+            format!("{file}:usageLedger.events.1"),
+            format!("{file}:usageLedger.events.2"),
+        ];
+        assert_eq!(result.skipped, locations);
+        let warnings: Vec<String> = result.warnings.iter().map(|w| w.message.clone()).collect();
+        assert_eq!(
+            warnings,
+            locations
+                .iter()
+                .map(|l| format!("skipping malformed amp usage ledger entry {l}\n"))
+                .collect::<Vec<_>>()
+        );
     }
 }
