@@ -2,6 +2,9 @@
 set -uo pipefail
 
 root=$(git rev-parse --show-toplevel)
+here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=/dev/null
+. "$here/proc.sh"
 run="$root/.verify/run"
 [ -f "$run/state.sh" ] || { echo "cleanup: nothing to stop"; exit 0; }
 # shellcheck source=/dev/null
@@ -18,9 +21,11 @@ for pid in "$SITE_PID" "$DOCS_PID"; do
     left=1
     continue
   fi
-  kill "$pid"
+  stop_process "$pid"
   for _ in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
-  kill -0 "$pid" 2>/dev/null && kill -9 "$pid"
+  if kill -0 "$pid" 2>/dev/null; then
+    if is_windows; then stop_process "$pid"; else kill -9 "$pid"; fi
+  fi
   echo "cleanup: stopped pid $pid"
 done
 if [ $left -ne 0 ]; then

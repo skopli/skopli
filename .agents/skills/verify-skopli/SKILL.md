@@ -176,7 +176,9 @@ Record the feature id and the entry point used with every artifact, and report a
 bash .agents/skills/verify-skopli/scripts/cleanup.sh
 ```
 
-It reads the PIDs from `.verify/run/state.sh`, confirms each command line is an `astro preview`, sends `SIGTERM`, waits up to ten seconds, sends `SIGKILL` to any server still alive, then removes `.verify/run/`.
+It reads the PIDs from `.verify/run/state.sh`, confirms each command line is an `astro preview`, and stops exactly those PIDs.
+On Linux it sends `SIGTERM`, waits up to ten seconds, then sends `SIGKILL` to any server still alive.
+In Git Bash on Windows it resolves `/proc/<pid>/winpid` and runs `powershell.exe -NoProfile -Command "Stop-Process -Id <pid>"` for that exact Windows PID.
 It never kills by name and never touches `.verify/evidence/`.
 Run it after every drive, including failed ones, so no preview server or port is left behind.
 Build outputs (`web/*/dist`, `native/`, `dist/`) stay in place; they are ordinary gitignored build artifacts.
@@ -203,5 +205,8 @@ It checks every input in a small finite domain against the documented promises a
 | `scripts/recapture.mjs` | `node .agents/skills/verify-skopli/scripts/recapture.mjs all --out <dir>`           | rerun the harness matrix and report drift, see `features/recapture.md` |
 | `scripts/os-home.sh`    | `eval "$(bash .agents/skills/verify-skopli/scripts/os-home.sh <cell-home>)"`        | point a harness at an isolated home on Linux, macOS or Windows         |
 
-Run by hand, the scripts other than `os-home.sh` and `recapture.mjs` work on Linux only, and they depend on `bash`, `curl`, `ss`, `/proc`, `git`, Node 24 and the repository's dev dependencies.
+Run by hand, the launch, doctor, cleanup, browser, golden and home paths work on Linux and in Git Bash on Windows; `gateway.ts`, `reconcile.mjs` and `promote.mjs` are exercised by hand on Linux.
+These scripts depend on `bash`, `curl`, `git`, Node 24 and the repository's dev dependencies.
+Linux port and process checks use `ss` and signals; Windows checks use `netstat`, `/proc/<pid>/winpid` and PowerShell `Stop-Process`.
+`os-home.sh` works on Linux, macOS and Windows.
 `recapture.mjs` also runs `gateway.ts`, `home.mjs` and `reconcile.mjs` on macOS and Windows.

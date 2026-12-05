@@ -3,6 +3,8 @@ set -euo pipefail
 
 root=$(git rev-parse --show-toplevel)
 here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=/dev/null
+. "$here/proc.sh"
 run="$root/.verify/run"
 site_port=${SKOPLI_SITE_PORT:-4321}
 docs_port=${SKOPLI_DOCS_PORT:-4322}
@@ -12,7 +14,7 @@ if [ -f "$run/state.sh" ]; then
   exit 1
 fi
 for port in "$site_port" "$docs_port"; do
-  if ss -ltn | grep -q ":$port "; then
+  if port_bound "$port"; then
     echo "launch: port $port is already bound by a process this run did not start" >&2
     exit 1
   fi
