@@ -232,14 +232,19 @@ fn read_log_text(file: &str) -> Option<LogText> {
 /// before it are kept, its own partial output is dropped, and the failure is
 /// reported as the second value.
 fn decode_zstd_frames(bytes: &[u8]) -> (Vec<u8>, bool) {
+    decode_zstd_frames_bounded(bytes, MAX_LOG_BYTES)
+}
+
+fn decode_zstd_frames_bounded(bytes: &[u8], limit: u64) -> (Vec<u8>, bool) {
     let mut cursor = std::io::Cursor::new(bytes);
     let mut out = Vec::new();
     while (cursor.position() as usize) < bytes.len() {
         let frame_start = out.len();
+        let remaining = limit + 1 - out.len() as u64;
         let decoded = ruzstd::decoding::StreamingDecoder::new(&mut cursor)
             .ok()
-            .and_then(|decoder| decoder.take(MAX_LOG_BYTES + 1).read_to_end(&mut out).ok());
-        if decoded.is_none() || out.len() as u64 > MAX_LOG_BYTES {
+            .and_then(|decoder| decoder.take(remaining).read_to_end(&mut out).ok());
+        if decoded.is_none() || out.len() as u64 > limit {
             out.truncate(frame_start);
             return (out, true);
         }
@@ -1012,6 +1017,15 @@ mod tests {
         let (out, truncated) = decode_zstd_frames(&bytes);
         assert!(truncated);
         assert_eq!(out, decode_zstd_frames(APPENDED_FRAMES).0);
+    }
+
+    #[test]
+    fn appended_frames_share_one_decode_budget() {
+        let frame = zstd_raw_frame(&[b'x'; 200]);
+        let bytes = frame.repeat(3);
+        let (out, truncated) = decode_zstd_frames_bounded(&bytes, 256);
+        assert!(truncated);
+        assert!(out.len() <= 256);
     }
 
     fn build_sqlite_db(path: &Path, session_rows: &[&str], event_rows: &[&str]) {
