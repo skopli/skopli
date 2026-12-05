@@ -14,6 +14,7 @@ use crate::types::{TokenCounts, UsageEvent};
 
 // only threads whose provider is Zed's hosted service are counted
 const ZED_HOSTED_PROVIDER: &str = "zed.dev";
+const MAX_THREAD_BLOB_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The zed reader wired into the harness registry. It reads one cumulative row
 /// per hosted thread from the zed `threads.db`, decoding json/zstd blobs. (No
@@ -152,10 +153,15 @@ fn decode_blob(data_type: Option<&str>, data: Option<Vec<u8>>) -> Result<Option<
         None => return Ok(None),
     };
     let text = if data_type == Some("zstd") {
-        let mut decoder =
-            ruzstd::decoding::StreamingDecoder::new(bytes.as_slice()).map_err(|_| ())?;
+        let decoder = ruzstd::decoding::StreamingDecoder::new(bytes.as_slice()).map_err(|_| ())?;
         let mut out = Vec::new();
-        decoder.read_to_end(&mut out).map_err(|_| ())?;
+        decoder
+            .take(MAX_THREAD_BLOB_BYTES + 1)
+            .read_to_end(&mut out)
+            .map_err(|_| ())?;
+        if out.len() as u64 > MAX_THREAD_BLOB_BYTES {
+            return Err(());
+        }
         String::from_utf8(out).map_err(|_| ())?
     } else {
         String::from_utf8(bytes).map_err(|_| ())?
@@ -329,5 +335,32 @@ pub fn read_zed(db_paths: &[PathBuf]) -> ReaderResult {
         events,
         skipped,
         warnings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_THREAD_BLOB_BYTES, decode_blob};
+
+    fn zstd_raw_frame(payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0xA0];
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        let mut offset = 0;
+        while offset < payload.len() {
+            let size = (payload.len() - offset).min(128 * 1024);
+            let last = usize::from(offset + size == payload.len());
+            let block_header: u32 = ((size as u32) << 3) | last as u32;
+            frame.extend_from_slice(&block_header.to_le_bytes()[..3]);
+            frame.extend_from_slice(&payload[offset..offset + size]);
+            offset += size;
+        }
+        frame
+    }
+
+    #[test]
+    fn oversized_zstd_thread_blob_is_malformed() {
+        let payload = vec![b'x'; MAX_THREAD_BLOB_BYTES as usize + 1];
+        let frame = zstd_raw_frame(&payload);
+        assert!(decode_blob(Some("zstd"), Some(frame)).is_err());
     }
 }

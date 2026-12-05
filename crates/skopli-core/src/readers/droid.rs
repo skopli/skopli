@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -7,7 +6,7 @@ use serde_json::Value;
 use super::reader::{Reader, ReaderContext};
 use super::shared::{
     ReaderResult, ReaderWarning, as_string, date_parse_ms, file_mtime_iso, file_stem_name,
-    finite_number, is_record, list_files, read_json, reparse_iso,
+    finite_number, is_record, list_files, read_json, read_text_file, reparse_iso,
 };
 use crate::types::{TokenCounts, UsageEvent};
 
@@ -99,7 +98,7 @@ fn sidecar_model(file: &str) -> Option<String> {
     } else {
         return None;
     };
-    let content = fs::read_to_string(&jsonl).ok()?;
+    let content = read_text_file(&jsonl, super::shared::MAX_READER_FILE_BYTES)?;
     let idx = content.find("Model:")?;
     let after = &content[idx + "Model:".len()..];
     let after = after.trim_start_matches([' ', '\t']);

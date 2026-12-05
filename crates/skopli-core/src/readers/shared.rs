@@ -1,5 +1,5 @@
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 use std::thread::{Builder, Scope, ScopedJoinHandle};
 
@@ -147,9 +147,29 @@ pub fn as_number(value: &Value) -> f64 {
     finite_number(value).unwrap_or(0.0)
 }
 
+pub const MAX_READER_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Read a regular file with a hard byte cap. Symlinks, devices, FIFOs, and
+/// oversized files are rejected before their contents are consumed.
+pub fn read_regular_file(path: &str, limit: u64) -> Option<Vec<u8>> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_file() || metadata.len() > limit {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+/// Read a bounded regular file as UTF-8.
+pub fn read_text_file(path: &str, limit: u64) -> Option<String> {
+    String::from_utf8(read_regular_file(path, limit)?).ok()
+}
+
 /// Read and parse a JSON file; `None` when the file is unreadable or malformed.
 pub fn read_json(path: &str) -> Option<Value> {
-    let content = fs::read_to_string(path).ok()?;
+    let content = read_text_file(path, MAX_READER_FILE_BYTES)?;
     serde_json::from_str::<Value>(&content).ok()
 }
 
@@ -559,6 +579,15 @@ mod tests {
             })
         });
         assert_eq!(result.unwrap_err().downcast_ref::<u32>(), Some(&5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_not_read_as_regular_files() {
+        let dir = super::scratch_dir("bounded-read");
+        let link = dir.join("api_conversation_history.json");
+        std::os::unix::fs::symlink("/dev/zero", &link).unwrap();
+        assert!(super::read_regular_file(&link.to_string_lossy(), 1024).is_none());
     }
 
     #[test]
