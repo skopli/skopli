@@ -2,6 +2,9 @@
 set -uo pipefail
 
 root=$(git rev-parse --show-toplevel)
+here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=/dev/null
+. "$here/proc.sh"
 state="$root/.verify/run/state.sh"
 ok=0
 fail() { echo "FAIL $*"; ok=1; }
@@ -14,7 +17,7 @@ pass() { echo "ok   $*"; }
 server() {
   local name=$1 pid=$2 port=$3
   if kill -0 "$pid" 2>/dev/null; then pass "$name pid $pid alive"; else fail "$name pid $pid not running"; fi
-  if ss -ltnp | grep ":$port " | grep -q "pid=$pid,"; then
+  if port_owned_by "$port" "$pid"; then
     pass "$name port $port owned by pid $pid"
   else
     fail "$name port $port not owned by pid $pid"
@@ -40,7 +43,7 @@ for built in "$root/web/docs/dist/skopli/index.html" "$root/web/site/dist/index.
     fail "$name missing; rebuild via launch"
     continue
   fi
-  stale=$(find "$root/web/docs/src" "$root/web/ui/src" "$root/web/site/src" -type f -newer "$built" | head -1)
+  stale=$(/usr/bin/find "$root/web/docs/src" "$root/web/ui/src" "$root/web/site/src" -type f -newer "$built" | head -1)
   if [ -n "$stale" ]; then fail "$name is older than ${stale#"$root"/}; rebuild via launch"; else pass "$name newer than site sources"; fi
 done
 

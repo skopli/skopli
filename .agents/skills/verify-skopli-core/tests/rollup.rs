@@ -126,9 +126,8 @@ fn rollup_agrees_with_the_typescript_facade() {
     report(failures, cases.len());
 }
 
-/// Known finding: the core sums `u64` counters unchecked, so two rows whose
-/// counters together exceed `u64::MAX` panic in a debug build and wrap in a
-/// release build, while the TypeScript facade keeps a (lossy) float total.
+/// Directed regression case for the closed wrap finding: two events whose
+/// counters together exceed `u64::MAX` saturate the row at the ceiling.
 #[test]
 fn counters_near_u64_max_do_not_wrap() {
     let mut big = PATTERNS[1];
