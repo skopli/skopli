@@ -1,12 +1,11 @@
 use std::collections::HashSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use super::shared::{
     ReaderResult, ReaderWarning, as_string, basename, dir_exists, dirname, finite_number,
-    is_record, list_files, parse_timestamp_to_iso, read_json,
+    is_record, list_files, parse_timestamp_to_iso, read_json, read_text_file,
 };
 use crate::types::{TokenCounts, UsageEvent};
 
@@ -105,9 +104,9 @@ fn tag_value(text: &str, tag: &str) -> Option<String> {
 /// `<model>` value inside any `<environment_details>` block wins.
 fn model_for_task(task_dir: &str) -> String {
     let sibling = format!("{task_dir}/api_conversation_history.json");
-    let text = match fs::read_to_string(&sibling) {
-        Ok(t) => t,
-        Err(_) => return "unknown".to_owned(),
+    let text = match read_text_file(&sibling, super::shared::MAX_READER_FILE_BYTES) {
+        Some(t) => t,
+        None => return "unknown".to_owned(),
     };
     let mut model: Option<String> = None;
     let open = "<environment_details>";
