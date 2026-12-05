@@ -207,6 +207,6 @@ It checks every input in a small finite domain against the documented promises a
 
 Run by hand, the launch, doctor, cleanup, browser, golden and home paths work on Linux and in Git Bash on Windows; `gateway.ts`, `reconcile.mjs` and `promote.mjs` are exercised by hand on Linux.
 These scripts depend on `bash`, `curl`, `git`, Node 24 and the repository's dev dependencies.
-Linux port and process checks use `ss` and signals; Windows checks use `netstat`, `/proc/<pid>/winpid` and PowerShell `Stop-Process`.
+Linux port and process checks use `ss` and signals; Windows checks use PowerShell `Get-NetTCPConnection`, `/proc/<pid>/winpid` and PowerShell `Stop-Process`.
 `os-home.sh` works on Linux, macOS and Windows.
 `recapture.mjs` also runs `gateway.ts`, `home.mjs` and `reconcile.mjs` on macOS and Windows.
