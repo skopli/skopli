@@ -254,7 +254,8 @@
           },
           "seed": "commandcode-anthropic-messages"
         }
-      }
+      },
+      "layoutIgnore": [".commandcode/config.json", ".commandcode/trusted-projects.json"]
     },
     "copilot": {
       "install": {
@@ -331,7 +332,7 @@
           "seed": "copilot-anthropic-messages"
         }
       },
-      "layoutIgnore": [".copilot/otel"]
+      "layoutIgnore": [".copilot/otel", ".copilot/logs", ".copilot/settings.json.lock"]
     },
     "amp": {
       "install": {
@@ -941,7 +942,12 @@
           },
           "seed": "kilo-anthropic-messages"
         }
-      }
+      },
+      "layoutIgnore": [
+        ".local/share/kilo/.metadata_never_index",
+        ".local/share/kilo/snapshot",
+        ".local/share/kilo/telemetry-id"
+      ]
     },
     "kilocode": {
       "install": null,
@@ -1018,7 +1024,7 @@
           "seed": "kimi-anthropic-messages"
         }
       },
-      "layoutIgnore": [".kimi-code/projects"]
+      "layoutIgnore": [".kimi-code/projects", ".kimi-code/sessions/.index-cache"]
     },
     "junie": {
       "install": {
@@ -1163,7 +1169,8 @@
       },
       "storeOs": {
         "windows": ["AppData/Roaming/Block/goose"]
-      }
+      },
+      "layoutIgnore": [".local/share/goose/apps", ".local/share/goose/model_catalog"]
     },
     "zed": {
       "install": null,
@@ -1359,7 +1366,13 @@
       },
       "storeOs": {
         "windows": ["AppData/Roaming/reasonix"]
-      }
+      },
+      "layoutIgnore": [
+        ".reasonix/desktop-posture-released.json",
+        ".reasonix/provider-keys.json",
+        ".reasonix/repair",
+        ".reasonix/state/legacy-keyring-checked"
+      ]
     },
     "kiro": {
       "install": {
