@@ -482,6 +482,19 @@ fn unified_identity(record: &Value) -> String {
     format!("row:{}", serde_json::to_string(record).unwrap_or_default())
 }
 
+fn skip_malformed_unified(
+    file: &str,
+    index: usize,
+    skipped: &mut Vec<String>,
+    warnings: &mut Vec<ReaderWarning>,
+) {
+    let location = format!("{file}:{}", index + 1);
+    skipped.push(location.clone());
+    warnings.push(ReaderWarning {
+        message: format!("skipping malformed grok inference record {location}\n"),
+    });
+}
+
 fn read_unified_log(
     file: &str,
     skipped: &mut Vec<String>,
@@ -527,17 +540,26 @@ fn read_unified_log(
         }
         let sid = match &sid {
             Some(s) if !s.trim().is_empty() => s.clone(),
-            _ => continue,
+            _ => {
+                skip_malformed_unified(file, *index, skipped, warnings);
+                continue;
+            }
         };
         let ctx = match ctx {
             Some(c) => c,
-            None => continue,
+            None => {
+                skip_malformed_unified(file, *index, skipped, warnings);
+                continue;
+            }
         };
         let prompt = ctx.get("prompt_tokens").and_then(finite_number);
         let completion = ctx.get("completion_tokens").and_then(finite_number);
         let (prompt, completion) = match (prompt, completion) {
             (Some(p), Some(c)) if p >= 0.0 && c >= 0.0 => (p, c),
-            _ => continue,
+            _ => {
+                skip_malformed_unified(file, *index, skipped, warnings);
+                continue;
+            }
         };
         let cached_raw = ctx
             .get("cached_prompt_tokens")
@@ -697,6 +719,39 @@ mod tests {
                 tokens.reasoning
             ),
             (4195, 43, 7654, 5)
+        );
+    }
+
+    #[test]
+    fn malformed_unified_records_are_skipped_with_diagnostics() {
+        let home = scratch_dir("grok-malformed-unified");
+        let logs = home.join(".grok").join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let file = logs.join("unified.jsonl").to_string_lossy().into_owned();
+        fs::write(
+            logs.join("unified.jsonl"),
+            concat!(
+                "{\"msg\":\"shell.turn.inference_done\",\"ts\":1700000000,\"ctx\":{\"prompt_tokens\":7,\"completion_tokens\":1}}\n",
+                "{\"msg\":\"shell.turn.inference_done\",\"sid\":\"s\",\"ts\":1700000000,\"ctx\":null}\n",
+                "{\"msg\":\"shell.turn.inference_done\",\"sid\":\"s\",\"ts\":1700000000,\"ctx\":{\"prompt_tokens\":\"oops\",\"completion_tokens\":1}}\n"
+            ),
+        )
+        .unwrap();
+        let result = GrokReader.read(&ReaderContext::new(&*home));
+        assert!(result.events.is_empty());
+        let locations = vec![
+            format!("{file}:1"),
+            format!("{file}:2"),
+            format!("{file}:3"),
+        ];
+        assert_eq!(result.skipped, locations);
+        let warnings: Vec<String> = result.warnings.iter().map(|w| w.message.clone()).collect();
+        assert_eq!(
+            warnings,
+            locations
+                .iter()
+                .map(|l| format!("skipping malformed grok inference record {l}\n"))
+                .collect::<Vec<_>>()
         );
     }
 }
