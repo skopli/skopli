@@ -9,7 +9,7 @@ use super::reader::{Reader, ReaderContext};
 use super::shared::{
     EpochUnit, ReaderResult, ReaderWarning, as_string, basename, dir_exists, dirname,
     epoch_to_iso_unit, finite_number, is_record, list_files, map_chunks, optional_cell,
-    required_cell,
+    read_regular_file, required_cell,
 };
 use super::sqlite_store::{blob_column, open_readonly, pragma_int, table_exists};
 use crate::types::{TokenCounts, UsageEvent};
@@ -199,6 +199,9 @@ fn session_logs(home: &Path) -> Vec<Vec<String>> {
         .collect()
 }
 
+const MAX_LOG_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_EVENT_BYTES: u64 = 4 * 1024 * 1024;
+
 /// The decoded text of a session log and whether a trailing zstd frame failed
 /// to decode (the text then holds only the frames before it).
 struct LogText {
@@ -210,7 +213,7 @@ struct LogText {
 /// file, or a zstd stream with no decodable frame, yields `None`, which the
 /// caller turns into the file-level malformed diagnostic.
 fn read_log_text(file: &str) -> Option<LogText> {
-    let bytes = std::fs::read(file).ok()?;
+    let bytes = read_regular_file(file, MAX_LOG_BYTES)?;
     let (bytes, truncated) = if file.ends_with(".zstd") {
         decode_zstd_frames(&bytes)
     } else {
@@ -229,14 +232,19 @@ fn read_log_text(file: &str) -> Option<LogText> {
 /// before it are kept, its own partial output is dropped, and the failure is
 /// reported as the second value.
 fn decode_zstd_frames(bytes: &[u8]) -> (Vec<u8>, bool) {
+    decode_zstd_frames_bounded(bytes, MAX_LOG_BYTES)
+}
+
+fn decode_zstd_frames_bounded(bytes: &[u8], limit: u64) -> (Vec<u8>, bool) {
     let mut cursor = std::io::Cursor::new(bytes);
     let mut out = Vec::new();
     while (cursor.position() as usize) < bytes.len() {
         let frame_start = out.len();
+        let remaining = limit + 1 - out.len() as u64;
         let decoded = ruzstd::decoding::StreamingDecoder::new(&mut cursor)
             .ok()
-            .and_then(|mut decoder| decoder.read_to_end(&mut out).ok());
-        if decoded.is_none() {
+            .and_then(|decoder| decoder.take(remaining).read_to_end(&mut out).ok());
+        if decoded.is_none() || out.len() as u64 > limit {
             out.truncate(frame_start);
             return (out, true);
         }
@@ -398,9 +406,15 @@ fn is_session_database(conn: &rusqlite::Connection) -> bool {
 fn decode_event_data(cell: rusqlite::types::ValueRef<'_>) -> Option<Value> {
     let bytes = blob_column(cell)?;
     let text = if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-        let mut decoder = ruzstd::decoding::StreamingDecoder::new(bytes.as_slice()).ok()?;
+        let decoder = ruzstd::decoding::StreamingDecoder::new(bytes.as_slice()).ok()?;
         let mut out = Vec::new();
-        decoder.read_to_end(&mut out).ok()?;
+        decoder
+            .take(MAX_EVENT_BYTES + 1)
+            .read_to_end(&mut out)
+            .ok()?;
+        if out.len() as u64 > MAX_EVENT_BYTES {
+            return None;
+        }
         String::from_utf8(out).ok()?
     } else {
         String::from_utf8(bytes).ok()?
@@ -1005,6 +1019,15 @@ mod tests {
         assert_eq!(out, decode_zstd_frames(APPENDED_FRAMES).0);
     }
 
+    #[test]
+    fn appended_frames_share_one_decode_budget() {
+        let frame = zstd_raw_frame(&[b'x'; 200]);
+        let bytes = frame.repeat(3);
+        let (out, truncated) = decode_zstd_frames_bounded(&bytes, 256);
+        assert!(truncated);
+        assert!(out.len() <= 256);
+    }
+
     fn build_sqlite_db(path: &Path, session_rows: &[&str], event_rows: &[&str]) {
         let conn = rusqlite::Connection::open(path).unwrap();
         conn.execute_batch(&format!(
@@ -1060,16 +1083,26 @@ mod tests {
     }
 
     fn zstd_raw_frame(payload: &[u8]) -> Vec<u8> {
-        assert!(
-            payload.len() < 256,
-            "test helper only frames small payloads"
-        );
-        let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0x20, payload.len() as u8];
-        let block_header: u32 = ((payload.len() as u32) << 3) | 1;
-        frame.push((block_header & 0xFF) as u8);
-        frame.push(((block_header >> 8) & 0xFF) as u8);
-        frame.push(((block_header >> 16) & 0xFF) as u8);
-        frame.extend_from_slice(payload);
+        let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD];
+        if payload.len() < 256 {
+            frame.push(0x20);
+            frame.push(payload.len() as u8);
+        } else {
+            frame.push(0xA0);
+            frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        }
+        let mut offset = 0;
+        while offset < payload.len() || (payload.is_empty() && offset == 0) {
+            let size = (payload.len() - offset).min(128 * 1024);
+            let last = usize::from(offset + size == payload.len());
+            let block_header: u32 = ((size as u32) << 3) | last as u32;
+            frame.extend_from_slice(&block_header.to_le_bytes()[..3]);
+            frame.extend_from_slice(&payload[offset..offset + size]);
+            offset += size;
+            if payload.is_empty() {
+                break;
+            }
+        }
         frame
     }
 
@@ -1254,6 +1287,13 @@ mod tests {
         assert_eq!(result.events[0].tokens.input, 100);
         assert_eq!(result.events[0].tokens.output, 50);
         assert_eq!(result.events[0].tokens.reasoning, 7);
+    }
+
+    #[test]
+    fn oversized_zstd_blob_event_data_is_rejected() {
+        let payload = vec![b'x'; MAX_EVENT_BYTES as usize + 1];
+        let frame = zstd_raw_frame(&payload);
+        assert!(decode_event_data(rusqlite::types::ValueRef::Blob(&frame)).is_none());
     }
 
     #[test]
