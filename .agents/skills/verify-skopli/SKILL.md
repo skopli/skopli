@@ -72,19 +72,19 @@ Run `node .agents/skills/verify-skopli/scripts/browser.mjs` with no steps to pri
 
 Stable handles on the docs site:
 
-| Handle                                                                        | Element                                                                                                       |
-| ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `role=button[name="Switch to light theme"]` / `[name="Switch to dark theme"]` | theme toggle in the header, label follows the current theme                                                   |
-| `html[data-theme]`                                                            | current theme, set by an inline script before first paint, persisted in `localStorage["skopli-theme"]`        |
-| `role=textbox[name="Search docs"]`                                            | docs search input once `pagefind-ui.js` has loaded; the name is the placeholder, there is no `searchbox` role |
-| `role=button[name="Search"]`                                                  | search toggle, only visible at widths of 860px and below                                                      |
-| `role=button[name="Menu"]`                                                    | sidebar toggle, only visible at widths of 860px and below                                                     |
-| `role=tab[name="Python"]` and the other eight language names                  | code tabs, choice persisted in `localStorage["skopli-lang"]`                                                  |
-| `role=button[name="Copy page"]`                                               | copies the page's Markdown twin, label flips to `Copied` for 1.5s                                             |
-| `role=button[name="More actions"]`                                            | chevron joined to `Copy page`; `aria-expanded` is the menu state                                              |
-| `role=menuitem[name="View as Markdown"]` and the other seven item names       | menu items, resolvable only while the menu is open                                                            |
-| `nav[aria-label="Docs"]`                                                      | sidebar                                                                                                       |
-| `nav[aria-label="Previous and next"]`                                         | pager                                                                                                         |
+| Handle                                                                        | Element                                                                                                                     |
+| ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `role=button[name="Switch to light theme"]` / `[name="Switch to dark theme"]` | theme toggle in the header, label follows the current theme                                                                 |
+| `html[data-theme]`                                                            | current theme, set by an inline script before first paint, persisted in `localStorage["skopli-theme"]`                      |
+| `role=textbox[name="Search docs"]`                                            | docs search input once `pagefind-ui.js` has loaded; the name comes from its `title` attribute, there is no `searchbox` role |
+| `role=button[name="Search"]`                                                  | search toggle, only visible at widths of 860px and below                                                                    |
+| `role=button[name="Menu"]`                                                    | sidebar toggle, only visible at widths of 860px and below                                                                   |
+| `role=tab[name="Python"]` and the other eight language names                  | code tabs, choice persisted in `localStorage["skopli-lang"]`                                                                |
+| `role=button[name="Copy page"]`                                               | copies the page's Markdown twin, label flips to `Copied` for 1.5s                                                           |
+| `role=button[name="More actions"]`                                            | chevron joined to `Copy page`; `aria-expanded` is the menu state                                                            |
+| `role=menuitem[name="View as Markdown"]` and the other seven item names       | menu items, resolvable only while the menu is open                                                                          |
+| `nav[aria-label="Docs"]`                                                      | sidebar                                                                                                                     |
+| `nav[aria-label="Previous and next"]`                                         | pager                                                                                                                       |
 
 Routes: docs pages are `/skopli/<slug>/`, their twins `/skopli/<slug>.md`, their cards `/skopli/og/<slug>.png`, the feeds `/skopli/llms.txt` and `/skopli/llms-full.txt`, the sitemap `/skopli/sitemap-index.xml`.
 The marketing site is `/` with sections `#harnesses` and the same theme toggle and code tabs; its feeds are `/llms.txt` and `/llms-full.txt`, its card `/og.png`, its sitemap `/sitemap-index.xml`; `/robots.txt` sits at each host root.
