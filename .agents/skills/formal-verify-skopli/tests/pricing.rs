@@ -9,8 +9,8 @@ use skopli_core::pricing::{
     GroupPricing, ModelPrice, PriceLookup, PriceMap, PriceTier, Pricing, PricingCatalog,
     PricingMode, RollupPricing, TierMode, candidate_keys, cost_usd, is_zero_cost,
 };
-use skopli_core::rollup::{Rollup, RollupBy, rollup, rollup_key};
-use skopli_core::types::TokenCounts;
+use skopli_core::rollup::{Rollup, RollupBy, rollup};
+use skopli_core::types::{TokenCounts, UsageEvent};
 
 fn tok(
     input: u64,
@@ -1040,6 +1040,33 @@ fn price_rollups_modes_and_tiered_aggregate_hold() {
     println!("price_rollups modes + tiered_aggregate: {checked} cases verified");
 }
 
+/// Independent expected-group key derivation for keyed dimensions, pinning the
+/// documented contract inside the test instead of calling the product's
+/// `rollup_key`: Model/Session/Harness group by the dimension value verbatim,
+/// Workspace falls back to `"(unknown)"`, and Day groups by the UTC calendar
+/// date, which for the always-Z-suffixed UTC corpus timestamps is the date
+/// prefix. A consistent change inside the product's `rollup_key` must fail this
+/// oracle rather than pass silently; divergence between `rollup()` bucket keys
+/// and `price_events` grouping is caught separately because `by_key` lookup
+/// panics on any bucket key the pinned oracle never produced.
+fn oracle_group_key(ev: &UsageEvent, by: RollupBy) -> String {
+    match by {
+        RollupBy::Model => ev.model.clone(),
+        RollupBy::Session => ev.session_id.clone(),
+        RollupBy::Harness => ev.harness.clone(),
+        RollupBy::Workspace => ev
+            .workspace
+            .clone()
+            .unwrap_or_else(|| "(unknown)".to_owned()),
+        RollupBy::Day => ev
+            .timestamp
+            .get(..10)
+            .expect("corpus timestamps are RFC3339 UTC")
+            .to_owned(),
+        RollupBy::Block => unreachable!("keyed-dimension oracle never sees RollupBy::Block"),
+    }
+}
+
 #[test]
 fn price_events_keyed_dimensions_match_oracle() {
     let flat_p = ModelPrice::flat(2.0, 8.0);
@@ -1182,7 +1209,10 @@ fn price_events_keyed_dimensions_match_oracle() {
                 // Build independent per-group oracle from input events in exact input order.
                 let mut by_key: BTreeMap<String, Vec<usize>> = BTreeMap::new();
                 for (pos, ev) in events.iter().enumerate() {
-                    by_key.entry(rollup_key(ev, &opts)).or_default().push(pos);
+                    by_key
+                        .entry(oracle_group_key(ev, by))
+                        .or_default()
+                        .push(pos);
                 }
 
                 for (group, want_rollup) in got.iter().zip(&want_rollups) {
