@@ -31,7 +31,7 @@ The crate is its own `[workspace]` with a local `Cargo.lock` seeded from the roo
 
 ## Coverage record
 
-Last confirmed sync commit: `c3efb4a`
+Last confirmed sync commit: `3f49fef`
 
 | File                                            | Functions covered                                                                                           | Checks                                                                                                                                                                                   |
 | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -75,16 +75,7 @@ Eight tests live in `tests/pricing.rs`; the independent oracles and Node bridge 
 
 ## Findings
 
-Two real product bugs reproduce at `c3efb4a` and are intentionally kept as failing checks so they cannot be masked:
-
-1. `price_events` drops pricing on every valid `RollupBy::Block` bucket (`crates/skopli-core/src/pricing/mod.rs:313,374`).
-   Counterexample: Two priced `claude-sonnet-4-5` events at `2026-08-01T00:10:00.000Z` and `2026-08-01T00:45:00.000Z` with `RollupBy::Block` (`tz: "UTC"`, `block_ms: None`).
-   `rollup()` emits bucket key `"2026-08-01T00:00:00.000Z"`, while `price_events` keys its internal `groups` map with `rollup_key()`, which returns the day key `"2026-08-01"` for `RollupBy::Block` (`crates/skopli-core/src/rollup.rs:172`).
-   `groups.get(&entry.key)` returns `None`, producing `GroupPricing::Empty { key: "2026-08-01T00:00:00.000Z" }`, which `skopli-wire` serializes as `{"attempted":["2026-08-01T00:00:00.000Z"],"model":"2026-08-01T00:00:00.000Z","priced":false}` with no `usd`.
-2. `candidate_keys` corrupts non-ASCII UTF-8 strings (`crates/skopli-core/src/pricing/match_model.rs:85-107`).
-   Counterexample: `candidate_keys("claudé-4-5")`.
-   `digit_dash_to_dot` iterates raw UTF-8 bytes and executes `out.push(bytes[i] as char)`, reinterpreting multi-byte UTF-8 sequences as Latin-1 code points.
-   Rust returns `["claudé-4-5", "claudÃ©-4.5"]`, while TypeScript `candidateKeys("claudé-4-5")` returns `["claudé-4-5", "claudé-4.5"]`.
+No open product findings remain at `3f49fef`, and all 8 checks pass.
 
 ## Bounds and limits
 
@@ -99,7 +90,6 @@ Not covered:
 - Negative rates, `NaN`/`Infinity` rates inside `ModelPrice`, or token counts above `2^53` where `u64 as f64` loses unit precision.
 - Non-UTC time zones for `price_events` with `RollupBy::Day` or `RollupBy::Block`, or sequences longer than 3 events.
 - `group_pricing_json` serialization of `GroupPricing` results: exercised only inside failure messages, never asserted.
-  The `Empty` wire shape quoted in Findings is descriptive, not verified.
 - Native FFI / `createPricing` end-to-end wire round-trips across Python, Ruby, Go, Java, C#, and Swift facades.
 
 ## Assumptions
@@ -128,7 +118,7 @@ Each deliberate single-line break below was applied to the working tree one at a
 | Disable zero-cost short-circuit in `match_model`                              | `crates/skopli-core/src/pricing/match_model.rs:294` | `matcher_ascii_invariants_and_typescript_parity` (panic at case matching zero-cost key)                                       |
 | Let a flat market hit return immediately instead of checking later catalogs   | `crates/skopli-core/src/pricing/mod.rs:211`         | `lookup_model_priority_lattice_holds` (`priority lattice mismatch for (Absent, FlatFallback, TieredFallback)`)                |
 | Drop `entry.calls > 1` from `price_rollups` `tier_exposed`                    | `crates/skopli-core/src/pricing/mod.rs:268`         | `price_rollups_modes_and_tiered_aggregate_hold` (`mode=Calculate model=tiered-m events=1 calls=2`)                            |
-| Remove `.filter(\|c\| c.is_finite())` from `price_events` recorded costs      | `crates/skopli-core/src/pricing/mod.rs:337`         | `price_events_keyed_dimensions_match_oracle` (`assertion left == right failed` on `NaN`/`Infinity`)                           |
+| Remove `.filter(\|c\| c.is_finite())` from `price_events` recorded costs      | `crates/skopli-core/src/pricing/mod.rs:336`         | `price_events_keyed_dimensions_match_oracle` (`assertion left == right failed` on `NaN`/`Infinity`)                           |
 | Change the workspace fallback in `rollup_key` from `(unknown)` to `(missing)` | `crates/skopli-core/src/rollup.rs:171`              | `price_events_keyed_dimensions_match_oracle` (group lookup panics: oracle pins `(unknown)`, product groups under `(missing)`) |
 
 ## When the verified code changes on purpose
@@ -136,4 +126,3 @@ Each deliberate single-line break below was applied to the working tree one at a
 - New `TierMode` or billing rule: update `oracle_effective_schedule` and `oracle_cost_usd` in `src/lib.rs` and add the new shape to `build_price_grid` in `tests/pricing.rs`.
 - New route prefix, family alias pattern, provider prefix, or `MODEL_ALIASES` entry: add representative inputs to `ascii_model_corpus` in `tests/pricing.rs` and verify Rust/TS parity holds.
 - New `PricingMode` or `GroupPricing` variant: extend the mode loops and oracle match arms in `tests/pricing.rs`.
-- Fix for the two documented findings: once `price_events` keys block groups by their block window and `digit_dash_to_dot` operates on UTF-8 `char` boundaries, all 8 tests will pass; remove the resolved item from `Findings` and advance the sync commit.
