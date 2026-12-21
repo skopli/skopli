@@ -40,7 +40,7 @@ Last confirmed sync commit: `c3efb4a`
 | `crates/skopli-core/src/pricing/match_model.rs` | `candidate_keys`, `is_zero_cost`, `match_model`, `family_alias`, `digit_dash_to_dot`, `strip_trailing_date` | `matcher_ascii_invariants_and_typescript_parity`, `matcher_utf8_preserves_non_ascii_and_matches_typescript`                                                                              |
 | `src/pricing/match.ts`                          | `candidateKeys`, `isZeroCost`, `matchModel`                                                                 | `matcher_ascii_invariants_and_typescript_parity`, `matcher_utf8_preserves_non_ascii_and_matches_typescript`                                                                              |
 | `crates/skopli-core/src/pricing/mod.rs`         | `Pricing::lookup_model`, `Pricing::price_rollups`, `Pricing::price_events`                                  | `lookup_model_priority_lattice_holds`, `price_rollups_modes_and_tiered_aggregate_hold`, `price_events_keyed_dimensions_match_oracle`, `price_events_block_dimension_prices_every_bucket` |
-| `crates/skopli-wire/src/wire.rs`                | `model_price_json`, `group_pricing_json`                                                                    | `cost_usd_agrees_bit_exactly_with_typescript`, `matcher_ascii_invariants_and_typescript_parity`, `price_events_block_dimension_prices_every_bucket`                                      |
+| `crates/skopli-wire/src/wire.rs`                | `model_price_json`                                                                                          | `cost_usd_agrees_bit_exactly_with_typescript`, `matcher_ascii_invariants_and_typescript_parity`                                                                                          |
 
 Advance the sync commit only after confirming that the tests and oracle in `src/lib.rs` and `tests/pricing.rs` still describe the covered code at the new commit (or use `/maintain-formal-verification-skill`).
 
@@ -98,6 +98,8 @@ Not covered:
 - Catalog source payload parsers (`crates/skopli-core/src/pricing/parse.rs` and `src/pricing/sources.ts`), network fetching, and on-disk TTL cache/refresh concurrency (`src/pricing/cache.ts`, `createPricing` memoization).
 - Negative rates, `NaN`/`Infinity` rates inside `ModelPrice`, or token counts above `2^53` where `u64 as f64` loses unit precision.
 - Non-UTC time zones for `price_events` with `RollupBy::Day` or `RollupBy::Block`, or sequences longer than 3 events.
+- `group_pricing_json` serialization of `GroupPricing` results: exercised only inside failure messages, never asserted.
+  The `Empty` wire shape quoted in Findings is descriptive, not verified.
 - Native FFI / `createPricing` end-to-end wire round-trips across Python, Ruby, Go, Java, C#, and Swift facades.
 
 ## Assumptions
