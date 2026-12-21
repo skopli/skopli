@@ -83,24 +83,24 @@ fn family_alias(variant: &str) -> Option<String> {
 /// two ASCII digits becomes `.`. The JS global replace does not re-scan a
 /// consumed digit, so overlapping matches share a digit exactly as JS does.
 fn digit_dash_to_dot(variant: &str) -> String {
-    let bytes = variant.as_bytes();
     let mut out = String::with_capacity(variant.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        // A match is digit, '-', digit starting at i; JS consumes all three and
-        // resumes after the second digit.
-        if i + 2 < bytes.len()
-            && bytes[i].is_ascii_digit()
-            && bytes[i + 1] == b'-'
-            && bytes[i + 2].is_ascii_digit()
+    let mut rest = variant;
+    while let Some(ch) = rest.chars().next() {
+        let bytes = rest.as_bytes();
+        // A match is digit, '-', digit at the start of `rest`; JS consumes all
+        // three and resumes after the second digit.
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_digit()
+            && bytes[1] == b'-'
+            && bytes[2].is_ascii_digit()
         {
-            out.push(bytes[i] as char);
+            out.push(bytes[0] as char);
             out.push('.');
-            out.push(bytes[i + 2] as char);
-            i += 3;
+            out.push(bytes[2] as char);
+            rest = &rest[3..];
         } else {
-            out.push(bytes[i] as char);
-            i += 1;
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
         }
     }
     out
@@ -306,5 +306,36 @@ pub fn match_model(model: &str, prices: &PriceMap, skip_zero_cost: bool) -> Matc
     MatchResult::Miss {
         attempted,
         zero_cost_key: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_keys_preserves_utf8_and_normalizes_digits() {
+        assert_eq!(
+            candidate_keys("claudé-4-5"),
+            vec!["claudé-4-5", "claudé-4.5"]
+        );
+        assert_eq!(
+            candidate_keys("modèle-3-5"),
+            vec!["modèle-3-5", "modèle-3.5"]
+        );
+        assert_eq!(candidate_keys("模型-1-2"), vec!["模型-1-2", "模型-1.2"]);
+        assert_eq!(
+            candidate_keys("foo–bar-1-2"),
+            vec!["foo–bar-1-2", "foo–bar-1.2"]
+        );
+        assert_eq!(
+            candidate_keys("🚀-1-2-3-4"),
+            vec!["🚀-1-2-3-4", "🚀-1.2-3.4"]
+        );
+        assert_eq!(
+            candidate_keys("claudé-1-2-3"),
+            vec!["claudé-1-2-3", "claudé-1.2-3"]
+        );
+        assert_eq!(candidate_keys("1-é-2-3"), vec!["1-é-2-3", "1-é-2.3"]);
     }
 }
