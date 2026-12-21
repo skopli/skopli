@@ -24,7 +24,7 @@ pub use types::{
 
 use std::collections::BTreeMap;
 
-use crate::rollup::{Rollup, RollupOptions, rollup, rollup_key};
+use crate::rollup::{Rollup, RollupOptions, rollup_with_buckets};
 use crate::types::UsageEvent;
 
 /// The costing mode. Mirrors `PricingMode` in src/pricing/index.ts.
@@ -302,21 +302,20 @@ impl Pricing {
         events: &[UsageEvent],
         options: &RollupOptions,
     ) -> Vec<PricedEventGroup> {
-        let grouped = rollup(events, options);
+        let (grouped, bucket_of) = rollup_with_buckets(events, options);
         let mode = self.mode;
 
         // Cache lookups per model so a repeated model is priced once.
         let mut lookups: BTreeMap<String, PriceLookup> = BTreeMap::new();
-        let mut groups: BTreeMap<String, EventGroup> = BTreeMap::new();
+        let mut groups: Vec<Option<EventGroup>> = (0..grouped.len()).map(|_| None).collect();
 
-        for event in events {
-            let key = rollup_key(event, options);
+        for (event, &bucket_idx) in events.iter().zip(&bucket_of) {
             let lookup = lookups
                 .entry(event.model.clone())
                 .or_insert_with(|| self.lookup_model(&event.model))
                 .clone();
 
-            let group = groups.entry(key).or_insert_with(|| EventGroup {
+            let group = groups[bucket_idx].get_or_insert_with(|| EventGroup {
                 usd: 0.0,
                 all_priced: true,
                 models: Vec::new(),
@@ -370,31 +369,30 @@ impl Pricing {
         let auto = mode == PricingMode::Auto;
 
         let mut out: Vec<PricedEventGroup> = Vec::with_capacity(grouped.len());
-        for entry in grouped {
-            let pricing = match groups.get(&entry.key) {
-                Some(group) if group.all_priced && group.hit.is_some() => {
-                    let hit = group.hit.as_ref().unwrap();
+        for (entry, group) in grouped.into_iter().zip(groups) {
+            let pricing = match group {
+                Some(mut group) if group.all_priced && group.hit.is_some() => {
+                    let hit = group.hit.unwrap();
                     let single = group.models.len() == 1;
                     let tier_exposed =
                         group.multi_call && single && hit.price.is_tiered() && !display;
                     if single {
                         let model = group
                             .models
-                            .first()
-                            .cloned()
+                            .into_iter()
+                            .next()
                             .unwrap_or_else(|| hit.model.clone());
                         GroupPricing::SingleHit {
-                            hit: hit.clone(),
+                            hit,
                             model,
                             usd: group.usd,
                             tiered_aggregate: tier_exposed,
                         }
                     } else {
-                        let mut models = group.models.clone();
-                        models.sort();
+                        group.models.sort();
                         GroupPricing::MultiHit {
                             usd: group.usd,
-                            models,
+                            models: group.models,
                         }
                     }
                 }
@@ -409,13 +407,13 @@ impl Pricing {
                     };
                     if group.models.len() == 1 && group.miss.is_some() {
                         GroupPricing::SingleMiss {
-                            miss: group.miss.as_ref().unwrap().clone(),
+                            miss: group.miss.unwrap(),
                             usd,
                         }
                     } else {
                         GroupPricing::MultiMiss {
                             key: entry.key.clone(),
-                            attempted: group.attempted.clone(),
+                            attempted: group.attempted,
                             usd,
                         }
                     }
@@ -467,5 +465,157 @@ mod tests {
         assert!(is_zero_cost(&p));
         p.input = 1.0;
         assert!(!is_zero_cost(&p));
+    }
+
+    fn usage_event(model: &str, timestamp: &str, input: u64) -> UsageEvent {
+        UsageEvent {
+            harness: "claude".to_owned(),
+            timestamp: timestamp.to_owned(),
+            session_id: "s1".to_owned(),
+            message_id: format!("{model}-{timestamp}"),
+            turn: true,
+            subagent: false,
+            model: model.to_owned(),
+            tokens: tokens(input, 0),
+            calls: Some(1),
+            cost_usd: None,
+            workspace: Some("w1".to_owned()),
+            title: None,
+        }
+    }
+
+    fn sonnet_pricing() -> Pricing {
+        let mut prices = PriceMap::new();
+        prices.insert("claude-sonnet-4-5".to_owned(), ModelPrice::flat(3.0, 15.0));
+        prices.insert("gpt-5".to_owned(), ModelPrice::flat(1.0, 5.0));
+        Pricing::new(
+            vec![PricingCatalog {
+                source: "market".to_owned(),
+                fetched_at: None,
+                prices,
+            }],
+            None,
+            PricingMode::Calculate,
+        )
+    }
+
+    #[test]
+    fn price_events_by_block_prices_default_and_custom_windows() {
+        let pricing = sonnet_pricing();
+        let events = vec![
+            usage_event("claude-sonnet-4-5", "2026-08-01T00:10:00.000Z", 1_000_000),
+            usage_event("claude-sonnet-4-5", "2026-08-01T00:45:00.000Z", 2_000_000),
+        ];
+
+        let default_opts = RollupOptions {
+            by: crate::rollup::RollupBy::Block,
+            tz: Some("UTC".to_owned()),
+            block_ms: None,
+        };
+        let single = pricing.price_events(&events, &default_opts);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].rollup.key, "2026-08-01T00:00:00.000Z");
+        match &single[0].pricing {
+            GroupPricing::SingleHit { model, usd, .. } => {
+                assert_eq!(model, "claude-sonnet-4-5");
+                assert!((usd - 9.0).abs() <= 1e-12, "expected $9.00, got {usd}");
+            }
+            other => panic!("expected SingleHit for default block, got {other:?}"),
+        }
+
+        let half_hour_opts = RollupOptions {
+            by: crate::rollup::RollupBy::Block,
+            tz: Some("UTC".to_owned()),
+            block_ms: Some(1_800_000),
+        };
+        let split = pricing.price_events(&events, &half_hour_opts);
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[0].rollup.key, "2026-08-01T00:00:00.000Z");
+        assert_eq!(split[1].rollup.key, "2026-08-01T00:30:00.000Z");
+        match (&split[0].pricing, &split[1].pricing) {
+            (
+                GroupPricing::SingleHit { usd: usd0, .. },
+                GroupPricing::SingleHit { usd: usd1, .. },
+            ) => {
+                assert!((usd0 - 3.0).abs() <= 1e-12, "expected $3.00, got {usd0}");
+                assert!((usd1 - 6.0).abs() <= 1e-12, "expected $6.00, got {usd1}");
+            }
+            other => panic!("expected two SingleHits for 30m blocks, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn price_events_by_block_handles_unsorted_subhour_dst_and_invalid() {
+        let pricing = sonnet_pricing();
+
+        // Unsorted sub-hour non-dividing width (40m): 00:45 opens [00:40, 01:20)
+        // which keeps 01:10; 01:20 opens [01:00, 01:40) as grain restarts at the hour.
+        let subhour_events = vec![
+            usage_event("gpt-5", "2026-08-01T01:20:00.000Z", 1_000_000),
+            usage_event("claude-sonnet-4-5", "2026-08-01T01:10:00.000Z", 1_000_000),
+            usage_event("gpt-5", "2026-08-01T00:45:00.000Z", 1_000_000),
+            usage_event("claude-sonnet-4-5", "not-a-date", 1_000_000),
+        ];
+        let subhour_opts = RollupOptions {
+            by: crate::rollup::RollupBy::Block,
+            tz: Some("UTC".to_owned()),
+            block_ms: Some(40 * 60_000),
+        };
+        let groups = pricing.price_events(&subhour_events, &subhour_opts);
+        let keys: Vec<&str> = groups.iter().map(|g| g.rollup.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "2026-08-01T00:40:00.000Z",
+                "2026-08-01T01:00:00.000Z",
+                "invalid-date",
+            ]
+        );
+        match &groups[0].pricing {
+            GroupPricing::MultiHit { usd, models } => {
+                assert_eq!(models, &["claude-sonnet-4-5", "gpt-5"]);
+                assert!((usd - 4.0).abs() <= 1e-12, "expected $4.00, got {usd}");
+            }
+            other => panic!("expected MultiHit for 00:40 block, got {other:?}"),
+        }
+        match &groups[1].pricing {
+            GroupPricing::SingleHit { model, usd, .. } => {
+                assert_eq!(model, "gpt-5");
+                assert!((usd - 1.0).abs() <= 1e-12, "expected $1.00, got {usd}");
+            }
+            other => panic!("expected SingleHit for 01:00 block, got {other:?}"),
+        }
+        match &groups[2].pricing {
+            GroupPricing::SingleHit { model, usd, .. } => {
+                assert_eq!(model, "claude-sonnet-4-5");
+                assert!((usd - 3.0).abs() <= 1e-12, "expected $3.00, got {usd}");
+            }
+            other => panic!("expected SingleHit for invalid-date block, got {other:?}"),
+        }
+
+        // Repeated fall-back hour in America/New_York keeps two separate 1h blocks.
+        let dst_events = vec![
+            usage_event("claude-sonnet-4-5", "2026-11-01T05:30:00.000Z", 1_000_000),
+            usage_event("gpt-5", "2026-11-01T06:30:00.000Z", 1_000_000),
+        ];
+        let dst_opts = RollupOptions {
+            by: crate::rollup::RollupBy::Block,
+            tz: Some("America/New_York".to_owned()),
+            block_ms: Some(3_600_000),
+        };
+        let dst_groups = pricing.price_events(&dst_events, &dst_opts);
+        assert_eq!(dst_groups.len(), 2);
+        assert_eq!(dst_groups[0].rollup.key, "2026-11-01T05:00:00.000Z");
+        assert_eq!(dst_groups[1].rollup.key, "2026-11-01T06:00:00.000Z");
+        match (&dst_groups[0].pricing, &dst_groups[1].pricing) {
+            (
+                GroupPricing::SingleHit { usd: usd0, .. },
+                GroupPricing::SingleHit { usd: usd1, .. },
+            ) => {
+                assert!((usd0 - 3.0).abs() <= 1e-12);
+                assert!((usd1 - 1.0).abs() <= 1e-12);
+            }
+            other => panic!("expected two SingleHits across DST fall-back, got {other:?}"),
+        }
     }
 }
