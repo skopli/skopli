@@ -1557,17 +1557,30 @@ describe("priceEvents", () => {
     }
   });
 
-  it('passes blockMs through so by: "block" groups match rollup', async () => {
+  it('passes blockMs through so by: "block" groups match rollup and price every bucket', async () => {
     const dir = tempDir();
     try {
       const events = [
-        claudeEvent(1_000, "s1"),
+        { ...claudeEvent(1_000, "s1"), timestamp: "2026-08-01T00:10:00.000Z" },
         { ...claudeEvent(1_000, "s2"), timestamp: "2026-08-01T00:45:00.000Z" },
       ];
-      const options = { by: "block", tz: "UTC", blockMs: 1_800_000 } as const;
-      const groups = await pricing(dir).priceEvents(events, options);
-      expect(groups.map((g) => g.key)).toEqual(rollup(events, options).map((r) => r.key));
-      expect(groups).toHaveLength(2);
+      const splitOptions = { by: "block", tz: "UTC", blockMs: 1_800_000 } as const;
+      const splitGroups = await pricing(dir).priceEvents(events, splitOptions);
+      expect(splitGroups.map((g) => g.key)).toEqual(rollup(events, splitOptions).map((r) => r.key));
+      expect(splitGroups).toHaveLength(2);
+      for (const group of splitGroups) {
+        expect(group.pricing.priced).toBe(true);
+        expect(group.pricing.usd).toBeCloseTo((1_000 * 3) / 1_000_000, 10);
+      }
+
+      const defaultOptions = { by: "block", tz: "UTC" } as const;
+      const singleGroups = await pricing(dir).priceEvents(events, defaultOptions);
+      expect(singleGroups.map((g) => g.key)).toEqual(
+        rollup(events, defaultOptions).map((r) => r.key),
+      );
+      expect(singleGroups).toHaveLength(1);
+      expect(singleGroups[0]?.pricing.priced).toBe(true);
+      expect(singleGroups[0]?.pricing.usd).toBeCloseTo((2_000 * 3) / 1_000_000, 10);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -206,22 +206,27 @@ pub fn block_end(start: i64, width: i64) -> i64 {
     start.saturating_add(width)
 }
 
-fn block_rollup(events: &[UsageEvent], options: &RollupOptions) -> Vec<Rollup> {
+fn block_rollup_with_buckets(
+    events: &[UsageEvent],
+    options: &RollupOptions,
+) -> (Vec<Rollup>, Vec<usize>) {
     let width = options
         .block_ms
         .filter(|w| *w > 0)
         .unwrap_or(DEFAULT_BLOCK_MS);
     let tz = options.tz.as_deref();
 
-    let mut ordered: Vec<(&UsageEvent, Option<i64>)> = events
+    let mut ordered: Vec<(usize, &UsageEvent, Option<i64>)> = events
         .iter()
-        .map(|e| (e, date_parse_ms(&e.timestamp)))
+        .enumerate()
+        .map(|(idx, e)| (idx, e, date_parse_ms(&e.timestamp)))
         .collect();
-    ordered.sort_by_key(|(_, ms)| (ms.is_none(), ms.unwrap_or(0)));
+    ordered.sort_by_key(|(_, _, ms)| (ms.is_none(), ms.unwrap_or(0)));
 
     let mut out: Vec<Rollup> = Vec::new();
+    let mut bucket_of = vec![0; events.len()];
     let mut end: Option<i64> = None;
-    for (event, ms) in ordered {
+    for (idx, event, ms) in ordered {
         let key = match ms {
             None => {
                 (out.last().is_none_or(|r| r.key != INVALID_DATE)).then(|| INVALID_DATE.to_owned())
@@ -236,24 +241,46 @@ fn block_rollup(events: &[UsageEvent], options: &RollupOptions) -> Vec<Rollup> {
         if let Some(key) = key {
             out.push(Rollup::empty(key));
         }
-        out.last_mut().expect("a block is open").add(event);
+        let bucket_idx = out.len() - 1;
+        out[bucket_idx].add(event);
+        bucket_of[idx] = bucket_idx;
     }
-    out
+    (out, bucket_of)
+}
+
+/// Aggregate `events` into rows keyed by `options.by`, returning each input
+/// event's bucket index in the returned row slice alongside the rows.
+pub(crate) fn rollup_with_buckets(
+    events: &[UsageEvent],
+    options: &RollupOptions,
+) -> (Vec<Rollup>, Vec<usize>) {
+    if options.by == RollupBy::Block {
+        return block_rollup_with_buckets(events, options);
+    }
+    let mut rows: std::collections::BTreeMap<String, (Rollup, Vec<usize>)> =
+        std::collections::BTreeMap::new();
+    for (idx, event) in events.iter().enumerate() {
+        let key = rollup_key(event, options);
+        let entry = rows
+            .entry(key.clone())
+            .or_insert_with(|| (Rollup::empty(key), Vec::new()));
+        entry.0.add(event);
+        entry.1.push(idx);
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    let mut bucket_of = vec![0; events.len()];
+    for (bucket_idx, (row, indices)) in rows.into_values().enumerate() {
+        out.push(row);
+        for idx in indices {
+            bucket_of[idx] = bucket_idx;
+        }
+    }
+    (out, bucket_of)
 }
 
 /// Aggregate `events` into rows keyed by `options.by`, sorted by key.
 pub fn rollup(events: &[UsageEvent], options: &RollupOptions) -> Vec<Rollup> {
-    if options.by == RollupBy::Block {
-        return block_rollup(events, options);
-    }
-    let mut rows: std::collections::BTreeMap<String, Rollup> = std::collections::BTreeMap::new();
-    for event in events {
-        let key = rollup_key(event, options);
-        rows.entry(key.clone())
-            .or_insert_with(|| Rollup::empty(key))
-            .add(event);
-    }
-    rows.into_values().collect()
+    rollup_with_buckets(events, options).0
 }
 
 #[cfg(test)]
