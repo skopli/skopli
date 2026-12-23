@@ -1,0 +1,20 @@
+{
+  "model": "claude-opus-5-6",
+  "tags": [{ "name": "acp" }],
+  "providerLock": "anthropic",
+  "providerLockTimestamp": "2026-12-22T13:55:00.000Z",
+  "tokenUsage": {
+    "inputTokens": 100,
+    "outputTokens": 25,
+    "cacheCreationTokens": 300,
+    "cacheReadTokens": 1200,
+    "thinkingTokens": 10
+  },
+  "inclusiveTokenUsage": {
+    "inputTokens": 150,
+    "outputTokens": 37,
+    "cacheCreationTokens": 300,
+    "cacheReadTokens": 1280,
+    "thinkingTokens": 13
+  }
+}

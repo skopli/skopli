@@ -1,0 +1,21 @@
+{
+  "model": "claude-opus-5-5",
+  "tags": [
+    {
+      "name": "subagent",
+      "metadata": {
+        "callingSessionId": "turn-new",
+        "callingToolUseId": "call_1"
+      }
+    }
+  ],
+  "providerLock": "anthropic",
+  "providerLockTimestamp": "2026-12-22T14:00:05.000Z",
+  "tokenUsage": {
+    "inputTokens": 50,
+    "outputTokens": 12,
+    "cacheCreationTokens": 0,
+    "cacheReadTokens": 80,
+    "thinkingTokens": 3
+  }
+}

@@ -1,0 +1,4 @@
+{"type":"session_start","id":"subagent-turn","version":1}
+{"type":"message","id":"msg-subagent-turn","timestamp":"2026-12-22T15:10:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"subagent done"}]}}
+{"type":"agent_turn_outcome","turnId":"t-subagent","reason":"completed","resultKind":"text","answerMessageId":"msg-subagent-turn"}
+{"type":"agent_turn_figures","turnId":"t-subagent","figures":{"tokenUsage":{"inputTokens":80,"outputTokens":15,"cacheCreationTokens":5,"cacheReadTokens":40,"thinkingTokens":3},"cliVersion":"1.39.0"}}

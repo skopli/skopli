@@ -173,18 +173,35 @@ fn parse_line(
         _ => None,
     };
     let cache_write1h = raw_write1h.filter(|&n| n >= 0.0);
+    let reasoning = match usage.get("output_tokens_details") {
+        None | Some(Value::Null) => Some(0.0),
+        Some(details) if is_record(details) => {
+            optional_nonneg_finite(details.get("thinking_tokens"))
+        }
+        Some(_) => None,
+    };
 
-    let (model, timestamp, input, output, cache_read, cache_write) =
-        match (model, timestamp, input, output, cache_read, cache_write) {
-            (Some(m), Some(t), Some(i), Some(o), Some(cr), Some(cw)) => (m, t, i, o, cr, cw),
-            _ => {
-                return ParseOutcome {
-                    event: None,
-                    role: LineRole::Assistant,
-                    malformed: true,
-                };
-            }
-        };
+    let (model, timestamp, input, output, cache_read, cache_write, reasoning) = match (
+        model,
+        timestamp,
+        input,
+        output,
+        cache_read,
+        cache_write,
+        reasoning,
+    ) {
+        (Some(m), Some(t), Some(i), Some(o), Some(cr), Some(cw), Some(r)) => {
+            (m, t, i, o, cr, cw, r)
+        }
+        _ => {
+            return ParseOutcome {
+                event: None,
+                role: LineRole::Assistant,
+                malformed: true,
+            };
+        }
+    };
+    let reasoning = reasoning.max(0.0).min(output.max(0.0));
     // When the provider answered in OpenAI chat shape, CodeBuddy copies
     // `prompt_tokens` (which includes the cached prefix) into `input_tokens`;
     // the raw usage kept next to it says so, and the cached part is booked once.
@@ -222,11 +239,11 @@ fn parse_line(
         model,
         tokens: TokenCounts {
             input: input as u64,
-            output: output as u64,
+            output: (output - reasoning).max(0.0) as u64,
             cache_read: cache_read as u64,
             cache_write: cache_write as u64,
             cache_write1h: cache_write1h.map(|n| n as u64),
-            reasoning: 0,
+            reasoning: reasoning as u64,
         },
         calls: None,
         cost_usd,
@@ -246,6 +263,13 @@ fn as_string_val(v: &Value) -> Option<String> {
 
 fn finite_val(v: &Value) -> Option<f64> {
     finite_number(v)
+}
+
+fn optional_nonneg_finite(value: Option<&Value>) -> Option<f64> {
+    match value {
+        None | Some(Value::Null) => Some(0.0),
+        Some(v) => finite_number(v).filter(|n| *n >= 0.0),
+    }
 }
 
 /// Read all Claude-Code-style transcript usage events from the given roots. For
@@ -304,5 +328,84 @@ pub fn read_claude_transcripts(roots: &[PathBuf], harness: &str) -> ReaderResult
         events,
         skipped,
         warnings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{LineRole, parse_line};
+
+    fn assistant_with_usage(usage: Value) -> super::ParseOutcome {
+        let line = json!({
+            "type": "assistant",
+            "timestamp": "2026-12-22T10:00:00.000Z",
+            "sessionId": "s",
+            "message": {
+                "id": "msg-1",
+                "model": "claude-opus-5-5",
+                "usage": usage,
+            }
+        });
+        parse_line(&line, "session.jsonl", 0, true, "claude")
+    }
+
+    fn usage_with_details(details: Value) -> Value {
+        json!({
+            "input_tokens": 100,
+            "output_tokens": 50,
+            "cache_read_input_tokens": 7,
+            "cache_creation_input_tokens": 3,
+            "output_tokens_details": details,
+        })
+    }
+
+    #[test]
+    fn thinking_tokens_split_out_of_billed_output() {
+        let outcome = assistant_with_usage(usage_with_details(json!({"thinking_tokens": 20})));
+        assert!(matches!(outcome.role, LineRole::Assistant));
+        assert!(!outcome.malformed);
+        let event = outcome.event.expect("valid usage event");
+        assert_eq!(event.tokens.input, 100);
+        assert_eq!(event.tokens.output, 30);
+        assert_eq!(event.tokens.reasoning, 20);
+        assert_eq!(event.tokens.output + event.tokens.reasoning, 50);
+        assert_eq!(event.tokens.cache_read, 7);
+        assert_eq!(event.tokens.cache_write, 3);
+    }
+
+    #[test]
+    fn null_thinking_details_are_absent_not_malformed() {
+        for details in [Value::Null, json!({"thinking_tokens": null})] {
+            let outcome = assistant_with_usage(usage_with_details(details));
+            assert!(!outcome.malformed);
+            let event = outcome.event.expect("valid usage event");
+            assert_eq!(event.tokens.output, 50);
+            assert_eq!(event.tokens.reasoning, 0);
+        }
+    }
+
+    #[test]
+    fn malformed_thinking_details_reject_the_record() {
+        for details in [
+            json!("bad"),
+            json!({"thinking_tokens": "bad"}),
+            json!({"thinking_tokens": -5}),
+        ] {
+            let outcome = assistant_with_usage(usage_with_details(details));
+            assert!(outcome.event.is_none());
+            assert!(outcome.malformed);
+        }
+    }
+
+    #[test]
+    fn thinking_tokens_clamp_to_the_billed_output_total() {
+        let outcome = assistant_with_usage(usage_with_details(json!({"thinking_tokens": 80})));
+        assert!(!outcome.malformed);
+        let event = outcome.event.expect("valid usage event");
+        assert_eq!(event.tokens.output, 0);
+        assert_eq!(event.tokens.reasoning, 50);
+        assert_eq!(event.tokens.output + event.tokens.reasoning, 50);
     }
 }

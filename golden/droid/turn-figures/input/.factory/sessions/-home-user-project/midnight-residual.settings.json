@@ -1,0 +1,13 @@
+{
+  "model": "gemini-4-neon",
+  "tags": [{ "name": "acp" }],
+  "providerLock": "google",
+  "providerLockTimestamp": "2026-12-22T23:24:52.173Z",
+  "tokenUsage": {
+    "inputTokens": 108242,
+    "outputTokens": 3567,
+    "cacheCreationTokens": 0,
+    "cacheReadTokens": 199366,
+    "thinkingTokens": 290
+  }
+}

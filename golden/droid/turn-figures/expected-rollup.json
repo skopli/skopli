@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "by": {
+    "model": [
+      {
+        "key": "claude-haiku-4-5-20251001",
+        "tokens": {
+          "input": 40,
+          "output": 5,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "reasoning": 0
+        },
+        "events": 1,
+        "turns": 1,
+        "calls": 1
+      },
+      {
+        "key": "claude-opus-5-5",
+        "tokens": {
+          "input": 150,
+          "output": 32,
+          "cacheRead": 130,
+          "cacheWrite": 7,
+          "reasoning": 7
+        },
+        "events": 3,
+        "turns": 1,
+        "calls": 3
+      },
+      {
+        "key": "claude-opus-5-6",
+        "tokens": {
+          "input": 60,
+          "output": 20,
+          "cacheRead": 1200,
+          "cacheWrite": 300,
+          "reasoning": 10
+        },
+        "events": 1,
+        "turns": 0,
+        "calls": 4
+      },
+      {
+        "key": "gemini-4-neon",
+        "tokens": {
+          "input": 108242,
+          "output": 3567,
+          "cacheRead": 199366,
+          "cacheWrite": 0,
+          "reasoning": 290
+        },
+        "events": 3,
+        "turns": 2,
+        "calls": 5
+      }
+    ],
+    "day": [
+      {
+        "key": "2026-12-22",
+        "tokens": {
+          "input": 770,
+          "output": 162,
+          "cacheRead": 3330,
+          "cacheWrite": 307,
+          "reasoning": 67
+        },
+        "events": 7,
+        "turns": 3,
+        "calls": 10
+      },
+      {
+        "key": "2026-12-23",
+        "tokens": {
+          "input": 107722,
+          "output": 3462,
+          "cacheRead": 197366,
+          "cacheWrite": 0,
+          "reasoning": 240
+        },
+        "events": 1,
+        "turns": 1,
+        "calls": 3
+      }
+    ],
+    "harness": [
+      {
+        "key": "droid",
+        "tokens": {
+          "input": 108492,
+          "output": 3624,
+          "cacheRead": 200696,
+          "cacheWrite": 307,
+          "reasoning": 307
+        },
+        "events": 8,
+        "turns": 4,
+        "calls": 13
+      }
+    ]
+  }
+}

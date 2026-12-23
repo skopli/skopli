@@ -417,13 +417,21 @@ impl TokenClass {
         let p = path.join(".").to_ascii_lowercase();
         let mut names = path.iter().rev().map(|s| s.to_ascii_lowercase());
         let mut last = names.next().unwrap_or_default();
-        if last == "tokens" {
+        let leaf_is_tokens = last == "tokens";
+        if leaf_is_tokens {
             last = names.next().unwrap_or_default();
         }
-        if p.contains("total") || last.contains("cost") || last.contains("price") {
+        if p.contains("total")
+            || last.contains("cost")
+            || last.contains("price")
+            || last.contains("duration")
+        {
             return None;
         }
-        if last.contains("reason") || last.contains("thought") {
+        if last.contains("reason")
+            || last.contains("thought")
+            || (last.contains("think") && (leaf_is_tokens || last.contains("token")))
+        {
             Some(Self::Reasoning)
         } else if last.replace('_', "").contains("cachemiss") {
             Some(Self::Input)
@@ -541,6 +549,9 @@ pub type Fault = (&'static str, String);
 /// restatement, may instead move its own event by `+1` and the next event by
 /// `-1` on the same counter (`judge_cumulative`).
 pub fn judge_bump(class: TokenClass, base: &Outcome, bumped: &Outcome) -> Result<(), Fault> {
+    if let Some(res) = judge_residual_disappearance(class, base, bumped) {
+        return res;
+    }
     let (b, a) = (&base.events, &bumped.events);
     let prefix = b.iter().zip(a).take_while(|(x, y)| x == y).count();
     let suffix = b[prefix..]
@@ -564,7 +575,25 @@ pub fn judge_bump(class: TokenClass, base: &Outcome, bumped: &Outcome) -> Result
         ([], [_]) | ([], []) => true,
         ([(x, _)], [(y, _)]) => x == y,
         ([(x1, b1), (x2, b2)], [(y1, a1), (y2, a2)]) if x1 == y1 && x2 == y2 => {
+            if let Some(res) = judge_session_residual(class, before, after) {
+                return res;
+            }
+            if x1.1 != x2.1 {
+                return Err((
+                    "cross-event attribution",
+                    format!("a cumulative {class:?} cell bump crossed sessions {x1:?} and {x2:?}"),
+                ));
+            }
             return judge_cumulative(class, [b1, b2], [a1, a2]);
+        }
+        _ if before.len() == after.len()
+            && before.len() > 2
+            && before.iter().zip(after).all(|((x, _), (y, _))| x == y) =>
+        {
+            if let Some(res) = judge_session_residual(class, before, after) {
+                return res;
+            }
+            false
         }
         _ => false,
     };
@@ -648,6 +677,144 @@ fn judge_cumulative(
         "cross-event attribution",
         format!("a {class:?} cell bumped by 1 moved two events by {moved:?}"),
     ))
+}
+
+/// A turn bump can make a one-token residual reach zero, at which point the
+/// residual event legitimately disappears. Identities are matched as multisets
+/// here because removing the residual shifts every later sorted position.
+fn judge_residual_disappearance(
+    class: TokenClass,
+    base: &Outcome,
+    bumped: &Outcome,
+) -> Option<Result<(), Fault>> {
+    if base.events.len() != bumped.events.len() + 1 {
+        return None;
+    }
+
+    let mut after_pool: Vec<&(Identity, [i128; 6])> = bumped.events.iter().collect();
+    let mut unmatched_before = Vec::new();
+    for before in &base.events {
+        if let Some(pos) = after_pool.iter().position(|after| **after == *before) {
+            after_pool.remove(pos);
+        } else {
+            unmatched_before.push(before);
+        }
+    }
+
+    let mut used_after = vec![false; after_pool.len()];
+    let mut pairs = Vec::new();
+    let mut removed = Vec::new();
+    for before in unmatched_before {
+        let pair = after_pool
+            .iter()
+            .enumerate()
+            .find(|(idx, after)| !used_after[*idx] && after.0 == before.0)
+            .map(|(idx, _)| idx);
+        if let Some(idx) = pair {
+            used_after[idx] = true;
+            pairs.push((before, after_pool[idx]));
+        } else {
+            removed.push(before);
+        }
+    }
+    if removed.len() != 1 || used_after.iter().any(|used| !used) {
+        return None;
+    }
+    let (res_id, res_before) = removed[0];
+    let residual_msg = format!("{}:residual", res_id.1);
+    if res_id.2 != residual_msg {
+        return None;
+    }
+    let own_idx = COUNTERS
+        .iter()
+        .position(|name| *name == class.own())
+        .unwrap();
+    let residual_was_one = res_before
+        .iter()
+        .enumerate()
+        .all(|(i, count)| *count == if i == own_idx { 1 } else { 0 });
+    let changed: Vec<_> = pairs
+        .iter()
+        .filter(|((_, before), (_, after))| before != after)
+        .collect();
+    if changed.is_empty() {
+        return None;
+    }
+    let valid = residual_was_one && changed.len() == 1 && {
+        let ((turn_id, turn_before), (_, turn_after)) = changed[0];
+        turn_id.1 == res_id.1
+            && turn_id.2 != residual_msg
+            && turn_before
+                .iter()
+                .zip(turn_after)
+                .enumerate()
+                .all(|(i, (before, after))| after - before == if i == own_idx { 1 } else { 0 })
+    };
+    if valid {
+        return Some(Ok(()));
+    }
+    Some(Err((
+        "cross-event attribution",
+        format!(
+            "a {class:?} cell bump removed residual {res_id:?} without the matching one-token turn offset; removed {removed:?}, changed {changed:?}"
+        ),
+    )))
+}
+
+/// A turn event whose tokens are subtracted from the same session's cumulative
+/// sidecar residual (`<session_id>:residual`) moves the turn's own counter by
+/// +1 and that residual event's same counter by -1, leaving every other event
+/// untouched.
+fn judge_session_residual(
+    class: TokenClass,
+    before: &[(Identity, [i128; 6])],
+    after: &[(Identity, [i128; 6])],
+) -> Option<Result<(), Fault>> {
+    let changed: Vec<_> = before
+        .iter()
+        .zip(after)
+        .filter(|((_, b), (_, a))| b != a)
+        .collect();
+    if changed.len() != 2 {
+        return None;
+    }
+    let [((id1, b1), (_, a1)), ((id2, b2), (_, a2))] = changed.as_slice() else {
+        return None;
+    };
+    let is_res1 = id1.2 == format!("{}:residual", id1.1);
+    let is_res2 = id2.2 == format!("{}:residual", id2.1);
+    let (res_b, res_a, turn_b, turn_a) = match (is_res1, is_res2) {
+        (true, false) => (b1, a1, b2, a2),
+        (false, true) => (b2, a2, b1, a1),
+        (true, true) => {
+            return Some(Err((
+                "cross-event attribution",
+                format!("a {class:?} cell bump offset two residual events {id1:?} and {id2:?}"),
+            )));
+        }
+        (false, false) => return None,
+    };
+    if id1.1 != id2.1 {
+        return Some(Err((
+            "cross-event attribution",
+            format!("a {class:?} cell bump offset residuals across sessions {id1:?} and {id2:?}"),
+        )));
+    }
+    let own = class.own();
+    let moved: Vec<(&str, i128, i128)> = COUNTERS
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (*name, turn_a[i] - turn_b[i], res_a[i] - res_b[i]))
+        .filter(|(_, dt, dr)| *dt != 0 || *dr != 0)
+        .collect();
+    if moved.as_slice() == [(own, 1, -1)] {
+        Some(Ok(()))
+    } else {
+        Some(Err((
+            "cross-event attribution",
+            format!("a {class:?} cell bumped by 1 moved turn and residual by {moved:?}"),
+        )))
+    }
 }
 
 /// The verdict for a token cell overwritten with text: the record is kept or
