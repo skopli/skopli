@@ -855,8 +855,8 @@ fn residual_bump_oracles_cover_disappearance_and_cross_session_offsets() {
         ev("t1", "s1", "s1:residual", 10),
     ]);
     let two_residual = outcome(&[
-        ev("t0", "s1", "s1:residual", 49),
-        ev("t1", "s1", "s1:residual", 11),
+        ev("t0", "s1", "s1:residual", 51),
+        ev("t1", "s1", "s1:residual", 9),
     ]);
     assert_eq!(
         judge_bump(TokenClass::Input, &two_residual_base, &two_residual).map_err(|f| f.0),

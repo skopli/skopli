@@ -714,13 +714,17 @@ pub fn read_droid(root: &Path) -> ReaderResult {
             .or(jsonl_session_id)
             .unwrap_or(stem_name);
 
+        let settings_modified = files
+            .settings
+            .as_deref()
+            .and_then(|f| date_parse_ms(&file_mtime_iso(f)));
         let jsonl_modified = files
             .jsonl
             .as_deref()
             .and_then(|f| date_parse_ms(&file_mtime_iso(f)));
         let mut modified = sidecar.as_ref().map(|s| s.modified).unwrap_or(0);
-        if let Some(jsonl_modified) = jsonl_modified {
-            modified = modified.max(jsonl_modified);
+        for file_modified in [settings_modified, jsonl_modified].into_iter().flatten() {
+            modified = modified.max(file_modified);
         }
 
         if let Some(prior) = by_session.get(&session_id)
@@ -855,6 +859,14 @@ pub fn read_droid(root: &Path) -> ReaderResult {
                     title: None,
                 });
             }
+        }
+
+        if files.settings.is_none()
+            && session_events.is_empty()
+            && entry_skipped.is_empty()
+            && entry_warnings.is_empty()
+        {
+            continue;
         }
 
         if by_session
@@ -1473,6 +1485,76 @@ mod tests {
         );
         assert!(res.skipped.is_empty(), "skipped: {:?}", res.skipped);
         assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
+    }
+
+    #[test]
+    fn inert_orphan_jsonl_never_supersedes_valid_session_usage() {
+        let dir = scratch_dir("droid-inert-orphan");
+        let write_jsonl = |name: &str, session: &str, modified: u64| {
+            let path = dir.join(format!("{name}.jsonl"));
+            fs::write(
+                &path,
+                format!(
+                    r#"{{"type":"session_start","id":"{session}"}}
+{{"type":"message","id":"m","timestamp":"2026-12-21T02:00:00.000Z"}}
+"#
+                ),
+            )
+            .unwrap();
+            set_mtime(&path, modified);
+        };
+        let write_settings = |name: &str, session: &str, input: u64, modified: u64| {
+            let path = dir.join(format!("{name}.settings.json"));
+            fs::write(
+                &path,
+                format!(
+                    r#"{{"session_id":"{session}","model":"gemini-4-neon","providerLockTimestamp":"2026-12-20T01:00:00.000Z","tokenUsage":{{"inputTokens":{input},"outputTokens":1}}}}"#
+                ),
+            )
+            .unwrap();
+            set_mtime(&path, modified);
+        };
+        write_jsonl("a-orphan-normal", "shared-normal", 2_000);
+        write_settings("z-valid-normal", "shared-normal", 17, 1_000);
+        write_settings("a-valid-reverse", "shared-reverse", 19, 1_000);
+        write_jsonl("z-orphan-reverse", "shared-reverse", 2_000);
+
+        let res = read_droid(&dir);
+        assert_eq!(res.events.len(), 2, "events: {:?}", res.events);
+        assert!(
+            res.events
+                .iter()
+                .any(|e| e.session_id == "shared-normal" && e.tokens.input == 17)
+        );
+        assert!(
+            res.events
+                .iter()
+                .any(|e| e.session_id == "shared-reverse" && e.tokens.input == 19)
+        );
+        assert!(res.skipped.is_empty(), "skipped: {:?}", res.skipped);
+        assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
+    }
+
+    #[test]
+    fn corrupt_newer_settings_copy_wins_and_stays_diagnosed() {
+        let dir = scratch_dir("droid-corrupt-mtime");
+        let corrupt = dir.join("shared.settings.json");
+        fs::write(&corrupt, "not json").unwrap();
+        set_mtime(&corrupt, 2_000);
+        let copy_dir = dir.join("copy");
+        fs::create_dir(&copy_dir).unwrap();
+        let valid = copy_dir.join("old.settings.json");
+        fs::write(
+            &valid,
+            r#"{"session_id":"shared","model":"gemini-4-neon","providerLockTimestamp":"2026-12-20T01:00:00.000Z","tokenUsage":{"inputTokens":23,"outputTokens":1}}"#,
+        )
+        .unwrap();
+        set_mtime(&valid, 1_000);
+
+        let res = read_droid(&dir);
+        assert!(res.events.is_empty(), "events: {:?}", res.events);
+        assert_eq!(res.skipped.len(), 1, "skipped: {:?}", res.skipped);
+        assert_eq!(res.warnings.len(), 1, "warnings: {:?}", res.warnings);
     }
 
     #[test]
