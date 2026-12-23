@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "harness": "droid",
+  "case": "turn-figures",
+  "home": ".",
+  "options": {
+    "harnesses": ["droid"],
+    "tz": "UTC"
+  },
+  "rollups": ["model", "day", "harness"]
+}

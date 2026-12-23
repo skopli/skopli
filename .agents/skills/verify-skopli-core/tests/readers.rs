@@ -189,6 +189,36 @@ const IGNORED_BY_DESIGN: &[(&str, &str, &str)] = &[
         "restates the last tokenUsage, which is read",
     ),
     (
+        "droid",
+        "figures.childTokenUsage.",
+        "child/subagent usage; each child session has its own session file, which is read",
+    ),
+    (
+        "droid",
+        "figures.tokenUsage.bySkill.",
+        "skill-scoped subset restating part of figures.tokenUsage, which is read",
+    ),
+    (
+        "droid",
+        "figures.tokenUsage.inputTokens=",
+        "turn totals restate the per-model byModel rows, which are read",
+    ),
+    (
+        "droid",
+        "figures.tokenUsage.outputTokens=",
+        "turn totals restate the per-model byModel rows, which are read",
+    ),
+    (
+        "droid",
+        "figures.tokenUsage.cacheCreationTokens=",
+        "turn totals restate the per-model byModel rows, which are read",
+    ),
+    (
+        "droid",
+        "figures.tokenUsage.cacheReadTokens=",
+        "turn totals restate the per-model byModel rows, which are read",
+    ),
+    (
         "pi",
         "usage.cost.",
         "dollar costs named after the counters they price",
@@ -587,6 +617,47 @@ fn a_cumulative_cell_moves_its_event_and_the_next_in_opposite_directions() {
             event(1, 11, 1),
             event(2, 10, 1),
             event(3, 9, 1)
+        ])),
+        Err("cross-event attribution")
+    );
+}
+
+#[test]
+fn a_turn_bump_may_offset_only_its_own_session_residual() {
+    let ev = |ts: &str, sess: &str, msg: &str, input: i128| {
+        (
+            (
+                ts.to_owned(),
+                sess.to_owned(),
+                msg.to_owned(),
+                "m".to_owned(),
+            ),
+            [input, 0, 0, 0, 0, 0],
+        )
+    };
+    let outcome = |events: &[(Identity, [i128; 6])]| Outcome {
+        events: events.to_vec(),
+        diagnostics: 0,
+    };
+    let base = outcome(&[
+        ev("t0", "s1", "s1:residual", 50),
+        ev("t1", "s1", "turn:a", 10),
+        ev("t2", "s1", "turn:b", 20),
+    ]);
+    let kind = |bumped: &Outcome| judge_bump(TokenClass::Input, &base, bumped).map_err(|f| f.0);
+    assert_eq!(
+        kind(&outcome(&[
+            ev("t0", "s1", "s1:residual", 49),
+            ev("t1", "s1", "turn:a", 10),
+            ev("t2", "s1", "turn:b", 21),
+        ])),
+        Ok(())
+    );
+    assert_eq!(
+        kind(&outcome(&[
+            ev("t0", "s1", "s1:residual", 51),
+            ev("t1", "s1", "turn:a", 10),
+            ev("t2", "s1", "turn:b", 19),
         ])),
         Err("cross-event attribution")
     );

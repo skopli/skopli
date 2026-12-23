@@ -1,0 +1,8 @@
+{"type":"session_start","id":"midnight-residual","version":1}
+{"type":"message","id":"msg-day1","timestamp":"2026-12-22T23:38:26.073Z","message":{"role":"assistant","content":[{"type":"text","text":"day 1"}]}}
+{"type":"agent_turn_outcome","turnId":"t-day1","reason":"completed","resultKind":"text","answerMessageId":"msg-day1"}
+{"type":"agent_turn_figures","turnId":"t-day1","figures":{"tokenUsage":{"inputTokens":20,"outputTokens":5,"byModel":{"gemini-4-neon":{"inputTokens":20,"outputTokens":5,"modelCalls":1}}},"cliVersion":"1.38.0"}}
+{"type":"message","id":"msg-day2","timestamp":"2026-12-23T12:54:28.383Z","message":{"role":"assistant","content":[{"type":"text","text":"day 2"}]}}
+{"type":"agent_turn_outcome","turnId":"t-day2","reason":"completed","resultKind":"text","answerMessageId":"msg-day2"}
+{"type":"agent_turn_figures","turnId":"t-bad","figures":{}}
+{"type":"agent_turn_figures","turnId":"t-day2","figures":{"tokenUsage":{"inputTokens":107722,"outputTokens":3462,"cacheCreationTokens":0,"cacheReadTokens":197366,"thinkingTokens":240,"byModel":{"gemini-4-neon":{"inputTokens":107722,"outputTokens":3462,"cacheCreationTokens":0,"cacheReadTokens":197366,"thinkingTokens":240,"modelCalls":3}}},"childTokenUsage":{"inputTokens":0,"outputTokens":0,"cacheCreationTokens":0,"cacheReadTokens":0,"thinkingTokens":0},"cliVersion":"1.39.0"}}

@@ -564,7 +564,19 @@ pub fn judge_bump(class: TokenClass, base: &Outcome, bumped: &Outcome) -> Result
         ([], [_]) | ([], []) => true,
         ([(x, _)], [(y, _)]) => x == y,
         ([(x1, b1), (x2, b2)], [(y1, a1), (y2, a2)]) if x1 == y1 && x2 == y2 => {
+            if let Some(res) = judge_session_residual(class, before, after) {
+                return res;
+            }
             return judge_cumulative(class, [b1, b2], [a1, a2]);
+        }
+        _ if before.len() == after.len()
+            && before.len() > 2
+            && before.iter().zip(after).all(|((x, _), (y, _))| x == y) =>
+        {
+            if let Some(res) = judge_session_residual(class, before, after) {
+                return res;
+            }
+            false
         }
         _ => false,
     };
@@ -648,6 +660,54 @@ fn judge_cumulative(
         "cross-event attribution",
         format!("a {class:?} cell bumped by 1 moved two events by {moved:?}"),
     ))
+}
+
+/// A turn event whose tokens are subtracted from the same session's cumulative
+/// sidecar residual (`<session_id>:residual`) moves the turn's own counter by
+/// +1 and that residual event's same counter by -1, leaving every other event
+/// untouched.
+fn judge_session_residual(
+    class: TokenClass,
+    before: &[(Identity, [i128; 6])],
+    after: &[(Identity, [i128; 6])],
+) -> Option<Result<(), Fault>> {
+    let changed: Vec<_> = before
+        .iter()
+        .zip(after)
+        .filter(|((_, b), (_, a))| b != a)
+        .collect();
+    if changed.len() != 2 {
+        return None;
+    }
+    let [((id1, b1), (_, a1)), ((id2, b2), (_, a2))] = changed.as_slice() else {
+        return None;
+    };
+    if id1.1 != id2.1 {
+        return None;
+    }
+    let residual_msg = format!("{}:residual", id1.1);
+    let (res_b, res_a, turn_b, turn_a) = if id1.2 == residual_msg && id2.2 != residual_msg {
+        (b1, a1, b2, a2)
+    } else if id2.2 == residual_msg && id1.2 != residual_msg {
+        (b2, a2, b1, a1)
+    } else {
+        return None;
+    };
+    let own = class.own();
+    let moved: Vec<(&str, i128, i128)> = COUNTERS
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (*name, turn_a[i] - turn_b[i], res_a[i] - res_b[i]))
+        .filter(|(_, dt, dr)| *dt != 0 || *dr != 0)
+        .collect();
+    if moved.as_slice() == [(own, 1, -1)] {
+        Some(Ok(()))
+    } else {
+        Some(Err((
+            "cross-event attribution",
+            format!("a {class:?} cell bumped by 1 moved turn and residual by {moved:?}"),
+        )))
+    }
 }
 
 /// The verdict for a token cell overwritten with text: the record is kept or
