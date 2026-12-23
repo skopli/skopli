@@ -18,15 +18,15 @@
       {
         "key": "claude-opus-5-5",
         "tokens": {
-          "input": 50,
-          "output": 12,
-          "cacheRead": 80,
-          "cacheWrite": 0,
-          "reasoning": 3
+          "input": 150,
+          "output": 32,
+          "cacheRead": 130,
+          "cacheWrite": 7,
+          "reasoning": 7
         },
-        "events": 1,
-        "turns": 0,
-        "calls": 1
+        "events": 3,
+        "turns": 1,
+        "calls": 3
       },
       {
         "key": "claude-opus-5-6",
@@ -59,15 +59,15 @@
       {
         "key": "2026-12-22",
         "tokens": {
-          "input": 670,
-          "output": 142,
-          "cacheRead": 3280,
-          "cacheWrite": 300,
-          "reasoning": 63
+          "input": 770,
+          "output": 162,
+          "cacheRead": 3330,
+          "cacheWrite": 307,
+          "reasoning": 67
         },
-        "events": 5,
-        "turns": 2,
-        "calls": 8
+        "events": 7,
+        "turns": 3,
+        "calls": 10
       },
       {
         "key": "2026-12-23",
@@ -87,15 +87,15 @@
       {
         "key": "droid",
         "tokens": {
-          "input": 108392,
-          "output": 3604,
-          "cacheRead": 200646,
-          "cacheWrite": 300,
-          "reasoning": 303
+          "input": 108492,
+          "output": 3624,
+          "cacheRead": 200696,
+          "cacheWrite": 307,
+          "reasoning": 307
         },
-        "events": 6,
-        "turns": 3,
-        "calls": 11
+        "events": 8,
+        "turns": 4,
+        "calls": 13
       }
     ]
   }

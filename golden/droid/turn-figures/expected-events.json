@@ -53,6 +53,38 @@
     },
     {
       "harness": "droid",
+      "timestamp": "2026-12-22T15:00:00.000Z",
+      "sessionId": "subagent-turn",
+      "messageId": "subagent-turn:residual",
+      "turn": false,
+      "subagent": true,
+      "model": "claude-opus-5-5",
+      "tokens": {
+        "input": 20,
+        "output": 5,
+        "cacheRead": 10,
+        "cacheWrite": 2,
+        "reasoning": 1
+      }
+    },
+    {
+      "harness": "droid",
+      "timestamp": "2026-12-22T15:10:00.000Z",
+      "sessionId": "subagent-turn",
+      "messageId": "turn:t-subagent",
+      "turn": true,
+      "subagent": true,
+      "model": "claude-opus-5-5",
+      "tokens": {
+        "input": 80,
+        "output": 15,
+        "cacheRead": 40,
+        "cacheWrite": 5,
+        "reasoning": 3
+      }
+    },
+    {
+      "harness": "droid",
       "timestamp": "2026-12-22T23:24:52.173Z",
       "sessionId": "midnight-residual",
       "messageId": "midnight-residual:residual",

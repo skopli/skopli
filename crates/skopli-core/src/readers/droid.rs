@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -7,8 +7,8 @@ use serde_json::Value;
 use super::reader::{Reader, ReaderContext};
 use super::shared::{
     MAX_READER_FILE_BYTES, ReaderResult, ReaderWarning, as_string, date_parse_ms, file_mtime_iso,
-    file_stem_name, finite_number, is_record, list_files, optional_cell, parse_timestamp_to_iso,
-    read_json, read_text_file, reparse_iso, required_cell,
+    file_stem_name, is_record, list_files, optional_cell, parse_timestamp_to_iso, read_json,
+    read_text_file, reparse_iso, required_cell,
 };
 use crate::types::{TokenCounts, UsageEvent};
 
@@ -102,7 +102,8 @@ fn model_from_jsonl_text(content: &str) -> Option<String> {
     // capture group [^"\\[]+ : up to (but excluding) '"', '\\', or '['
     let end = after.find(['"', '\\', '[']).unwrap_or(after.len());
     let captured = &after[..end];
-    Some(normalize_model(captured))
+    let normalized = normalize_model(captured);
+    (!normalized.is_empty()).then_some(normalized)
 }
 
 fn provider_model(provider: Option<&str>) -> String {
@@ -121,14 +122,6 @@ fn has_subagent_tag(raw: &Value) -> bool {
             tags.iter()
                 .any(|t| t.get("name").and_then(Value::as_str) == Some("subagent"))
         })
-}
-
-fn finite_number_of(usage: &Value, key: &str) -> u64 {
-    usage
-        .get(key)
-        .and_then(finite_number)
-        .unwrap_or(0.0)
-        .max(0.0) as u64
 }
 
 fn parse_strict_tokens(usage: &Value) -> Option<TokenCounts> {
@@ -179,6 +172,13 @@ struct SessionFiles {
     jsonl: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidecarUsageState {
+    Missing,
+    Invalid,
+    Valid,
+}
+
 struct SidecarData {
     session_id: Option<String>,
     timestamp: String,
@@ -186,21 +186,23 @@ struct SidecarData {
     model: Option<String>,
     provider_lock: Option<String>,
     subagent: bool,
-    tokens: TokenCounts,
+    tokens: Option<TokenCounts>,
+    token_usage: SidecarUsageState,
 }
 
 #[derive(Deserialize)]
 struct JsonlStamp {
     #[serde(rename = "type")]
-    kind: Option<String>,
-    id: Option<String>,
+    kind: Option<Value>,
+    id: Option<Value>,
     timestamp: Option<Value>,
     #[serde(rename = "turnId")]
-    turn_id: Option<String>,
+    turn_id: Option<Value>,
     #[serde(rename = "answerMessageId")]
-    answer_message_id: Option<String>,
+    answer_message_id: Option<Value>,
 }
 
+#[derive(Clone)]
 struct OutcomeMeta {
     timestamp: Option<String>,
     answer_message_id: Option<String>,
@@ -209,14 +211,13 @@ struct OutcomeMeta {
 struct RawFigure {
     line_no: usize,
     value: Value,
+    outcome: Option<OutcomeMeta>,
     prev_ts: Option<String>,
     next_ts: Option<String>,
 }
 
 struct ParsedJsonl {
-    session_start_id: Option<String>,
     msg_ts_by_id: HashMap<String, String>,
-    outcomes_by_turn: HashMap<String, OutcomeMeta>,
     figures: Vec<RawFigure>,
 }
 
@@ -235,37 +236,27 @@ fn parse_sidecar(
             return None;
         }
     };
-    let usage = if is_record(&raw) {
-        raw.get("tokenUsage")
-    } else {
-        None
-    };
-    let usage = match usage {
-        Some(u) if is_record(u) => u,
-        _ => {
-            skipped.push(file.to_owned());
-            warnings.push(ReaderWarning {
-                message: format!("skipping malformed droid session {file}\n"),
-            });
-            return None;
-        }
-    };
-    let input = usage.get("inputTokens").and_then(finite_number);
-    let output = usage.get("outputTokens").and_then(finite_number);
-    let (input, output) = match (input, output) {
-        (Some(i), Some(o)) => (i, o),
-        _ => {
-            skipped.push(file.to_owned());
-            warnings.push(ReaderWarning {
-                message: format!("skipping malformed droid session {file}\n"),
-            });
-            return None;
-        }
+    if !is_record(&raw) {
+        skipped.push(file.to_owned());
+        warnings.push(ReaderWarning {
+            message: format!("skipping malformed droid session {file}\n"),
+        });
+        return None;
+    }
+
+    let (tokens, token_usage) = match raw.get("tokenUsage") {
+        None | Some(Value::Null) => (None, SidecarUsageState::Missing),
+        Some(usage) if is_record(usage) => match parse_strict_tokens(usage) {
+            Some(tokens) => (Some(tokens), SidecarUsageState::Valid),
+            None => (None, SidecarUsageState::Invalid),
+        },
+        Some(_) => (None, SidecarUsageState::Invalid),
     };
     let session_id = raw
         .get("session_id")
         .and_then(as_string)
-        .or_else(|| raw.get("id").and_then(as_string));
+        .filter(|s| !s.is_empty())
+        .or_else(|| raw.get("id").and_then(as_string).filter(|s| !s.is_empty()));
     let mtime_iso = file_mtime_iso(file);
     let timestamp = raw
         .get("providerLockTimestamp")
@@ -277,14 +268,6 @@ fn parse_sidecar(
     let model = raw.get("model").and_then(as_string);
     let provider_lock = raw.get("providerLock").and_then(as_string);
     let subagent = has_subagent_tag(&raw);
-    let tokens = TokenCounts {
-        input: input.max(0.0) as u64,
-        output: output.max(0.0) as u64,
-        cache_read: finite_number_of(usage, "cacheReadTokens"),
-        cache_write: finite_number_of(usage, "cacheCreationTokens"),
-        cache_write1h: None,
-        reasoning: finite_number_of(usage, "thinkingTokens"),
-    };
     Some(SidecarData {
         session_id,
         timestamp,
@@ -293,7 +276,106 @@ fn parse_sidecar(
         provider_lock,
         subagent,
         tokens,
+        token_usage,
     })
+}
+
+fn non_empty_string(value: &Value) -> Option<String> {
+    as_string(value).filter(|s| !s.is_empty())
+}
+
+struct StampParts {
+    kind: Option<String>,
+    id: Option<String>,
+    timestamp: Option<String>,
+    turn_id: Option<String>,
+    answer_message_id: Option<String>,
+}
+
+impl JsonlStamp {
+    fn into_parts(self) -> StampParts {
+        StampParts {
+            kind: self.kind.as_ref().and_then(non_empty_string),
+            id: self.id.as_ref().and_then(non_empty_string),
+            timestamp: self.timestamp.as_ref().and_then(parse_timestamp_to_iso),
+            turn_id: self.turn_id.as_ref().and_then(non_empty_string),
+            answer_message_id: self.answer_message_id.as_ref().and_then(non_empty_string),
+        }
+    }
+}
+
+impl StampParts {
+    fn from_value(value: &Value) -> Self {
+        Self {
+            kind: value.get("type").and_then(non_empty_string),
+            id: value.get("id").and_then(non_empty_string),
+            timestamp: value.get("timestamp").and_then(parse_timestamp_to_iso),
+            turn_id: value.get("turnId").and_then(non_empty_string),
+            answer_message_id: value.get("answerMessageId").and_then(non_empty_string),
+        }
+    }
+}
+
+fn skip_malformed_figure(
+    jsonl_path: &str,
+    line_no: usize,
+    skipped: &mut Vec<String>,
+    warnings: &mut Vec<ReaderWarning>,
+) {
+    let loc = format!("{jsonl_path}:{line_no}");
+    warnings.push(ReaderWarning {
+        message: format!("skipping malformed droid turn figure {loc}\n"),
+    });
+    skipped.push(loc);
+}
+
+fn record_stamp(
+    stamp: StampParts,
+    msg_ts_by_id: &mut HashMap<String, String>,
+    outcomes_by_turn: &mut HashMap<String, OutcomeMeta>,
+    last_ts: &mut Option<String>,
+    figures: &mut [RawFigure],
+    pending_next_ts: &mut Vec<usize>,
+) {
+    if let Some(ts) = &stamp.timestamp {
+        *last_ts = Some(ts.clone());
+        for fig_idx in pending_next_ts.drain(..) {
+            figures[fig_idx].next_ts = Some(ts.clone());
+        }
+    }
+    match stamp.kind.as_deref() {
+        Some("session_start") => {}
+        Some("agent_turn_outcome") => {
+            if let Some(tid) = stamp.turn_id {
+                record_outcome(
+                    outcomes_by_turn,
+                    tid,
+                    stamp.timestamp,
+                    stamp.answer_message_id,
+                );
+            }
+        }
+        _ => {
+            if let (Some(id), Some(ts)) = (stamp.id, stamp.timestamp) {
+                msg_ts_by_id.insert(id, ts);
+            }
+        }
+    }
+}
+
+fn record_outcome(
+    outcomes_by_turn: &mut HashMap<String, OutcomeMeta>,
+    turn_id: String,
+    timestamp: Option<String>,
+    answer_message_id: Option<String>,
+) {
+    outcomes_by_turn.insert(
+        turn_id,
+        OutcomeMeta {
+            timestamp,
+            answer_message_id,
+        },
+    );
 }
 
 /// Scans a `.jsonl` transcript known to contain `TURN_FIGURES_MARKER`, parsing
@@ -305,7 +387,6 @@ fn scan_jsonl_for_figures(
     skipped: &mut Vec<String>,
     warnings: &mut Vec<ReaderWarning>,
 ) -> ParsedJsonl {
-    let mut session_start_id = None;
     let mut msg_ts_by_id = HashMap::new();
     let mut outcomes_by_turn = HashMap::new();
     let mut figures: Vec<RawFigure> = Vec::new();
@@ -327,18 +408,29 @@ fn scan_jsonl_for_figures(
                         if prev_ts.is_none() {
                             pending_next_ts.push(fig_idx);
                         }
+                        let turn_id = value.get("turnId").and_then(non_empty_string);
+                        let outcome = turn_id
+                            .as_ref()
+                            .and_then(|tid| outcomes_by_turn.get(tid))
+                            .cloned();
+                        let explicit_ts = value.get("timestamp").and_then(parse_timestamp_to_iso);
                         figures.push(RawFigure {
                             line_no,
                             value,
+                            outcome,
                             prev_ts,
                             next_ts: None,
                         });
+                        if let Some(ts) = explicit_ts {
+                            for pending_idx in pending_next_ts.drain(..) {
+                                figures[pending_idx].next_ts = Some(ts.clone());
+                            }
+                            last_ts = Some(ts);
+                        }
                         continue;
                     }
-                    // Substring appeared inside a non-figure record (e.g. message text).
-                    record_stamp_from_value(
-                        &value,
-                        &mut session_start_id,
+                    record_stamp(
+                        StampParts::from_value(&value),
                         &mut msg_ts_by_id,
                         &mut outcomes_by_turn,
                         &mut last_ts,
@@ -346,13 +438,7 @@ fn scan_jsonl_for_figures(
                         &mut pending_next_ts,
                     );
                 }
-                Err(_) => {
-                    let loc = format!("{jsonl_path}:{line_no}");
-                    warnings.push(ReaderWarning {
-                        message: format!("skipping malformed droid turn figure {loc}\n"),
-                    });
-                    skipped.push(loc);
-                }
+                Err(_) => skip_malformed_figure(jsonl_path, line_no, skipped, warnings),
             }
             continue;
         }
@@ -360,123 +446,37 @@ fn scan_jsonl_for_figures(
         let Ok(stamp) = serde_json::from_str::<JsonlStamp>(line) else {
             continue;
         };
-        let parsed_ts = stamp.timestamp.as_ref().and_then(parse_timestamp_to_iso);
-        if let Some(ts) = &parsed_ts {
-            last_ts = Some(ts.clone());
-            for fig_idx in pending_next_ts.drain(..) {
-                figures[fig_idx].next_ts = Some(ts.clone());
-            }
-        }
-        match stamp.kind.as_deref() {
-            Some("session_start") => {
-                if session_start_id.is_none() {
-                    session_start_id = stamp.id.filter(|s| !s.is_empty());
-                }
-            }
-            Some("agent_turn_outcome") => {
-                if let Some(tid) = stamp.turn_id.filter(|s| !s.is_empty()) {
-                    outcomes_by_turn.insert(
-                        tid,
-                        OutcomeMeta {
-                            timestamp: parsed_ts,
-                            answer_message_id: stamp.answer_message_id.filter(|s| !s.is_empty()),
-                        },
-                    );
-                }
-            }
-            _ => {
-                if let (Some(id), Some(ts)) = (stamp.id.filter(|s| !s.is_empty()), parsed_ts) {
-                    msg_ts_by_id.insert(id, ts);
-                }
-            }
-        }
+        record_stamp(
+            stamp.into_parts(),
+            &mut msg_ts_by_id,
+            &mut outcomes_by_turn,
+            &mut last_ts,
+            &mut figures,
+            &mut pending_next_ts,
+        );
     }
 
     ParsedJsonl {
-        session_start_id,
         msg_ts_by_id,
-        outcomes_by_turn,
         figures,
     }
 }
 
-fn record_stamp_from_value(
-    value: &Value,
-    session_start_id: &mut Option<String>,
-    msg_ts_by_id: &mut HashMap<String, String>,
-    outcomes_by_turn: &mut HashMap<String, OutcomeMeta>,
-    last_ts: &mut Option<String>,
-    figures: &mut [RawFigure],
-    pending_next_ts: &mut Vec<usize>,
-) {
-    let parsed_ts = value.get("timestamp").and_then(parse_timestamp_to_iso);
-    if let Some(ts) = &parsed_ts {
-        *last_ts = Some(ts.clone());
-        for fig_idx in pending_next_ts.drain(..) {
-            figures[fig_idx].next_ts = Some(ts.clone());
-        }
-    }
-    match value.get("type").and_then(Value::as_str) {
-        Some("session_start") => {
-            if session_start_id.is_none() {
-                *session_start_id = value
-                    .get("id")
-                    .and_then(as_string)
-                    .filter(|s| !s.is_empty());
-            }
-        }
-        Some("agent_turn_outcome") => {
-            if let Some(tid) = value
-                .get("turnId")
-                .and_then(as_string)
-                .filter(|s| !s.is_empty())
-            {
-                outcomes_by_turn.insert(
-                    tid,
-                    OutcomeMeta {
-                        timestamp: parsed_ts,
-                        answer_message_id: value
-                            .get("answerMessageId")
-                            .and_then(as_string)
-                            .filter(|s| !s.is_empty()),
-                    },
-                );
-            }
-        }
-        _ => {
-            if let (Some(id), Some(ts)) = (
-                value
-                    .get("id")
-                    .and_then(as_string)
-                    .filter(|s| !s.is_empty()),
-                parsed_ts,
-            ) {
-                msg_ts_by_id.insert(id, ts);
-            }
-        }
-    }
-}
-
-fn resolve_figure_timestamp(
-    fig: &RawFigure,
-    parsed: &ParsedJsonl,
-    turn_id: Option<&str>,
-    fallback_ts: &str,
-) -> String {
+fn resolve_figure_timestamp(fig: &RawFigure, parsed: &ParsedJsonl, fallback_ts: &str) -> String {
     if let Some(ts) = fig.value.get("timestamp").and_then(parse_timestamp_to_iso) {
         return ts;
     }
-    let outcome = turn_id.and_then(|tid| parsed.outcomes_by_turn.get(tid));
+    let outcome = fig.outcome.as_ref();
     if let Some(ts) = outcome.and_then(|o| o.timestamp.as_ref()) {
-        return ts.clone();
-    }
-    if let Some(ts) = &fig.prev_ts {
         return ts.clone();
     }
     if let Some(ts) = outcome
         .and_then(|o| o.answer_message_id.as_ref())
         .and_then(|mid| parsed.msg_ts_by_id.get(mid))
     {
+        return ts.clone();
+    }
+    if let Some(ts) = &fig.prev_ts {
         return ts.clone();
     }
     if let Some(ts) = &fig.next_ts {
@@ -499,48 +499,28 @@ fn parse_figure_events(
     skipped: &mut Vec<String>,
     warnings: &mut Vec<ReaderWarning>,
 ) -> (Vec<UsageEvent>, TokenCounts) {
+    enum FigurePayload<'a> {
+        Models(Vec<(&'a str, TokenCounts, Option<u64>)>),
+        Single(TokenCounts),
+    }
+
     let mut events = Vec::new();
     let mut sum_tokens = TokenCounts::default();
     let mut turn_key_counts: HashMap<String, usize> = HashMap::new();
+    let mut used_turn_keys: HashSet<String> = HashSet::new();
+    let mut emitted_message_ids: HashSet<String> = HashSet::new();
 
     for fig in &parsed.figures {
         let Some(figures_obj) = fig.value.get("figures").filter(|v| is_record(v)) else {
-            let loc = format!("{}:{}", ctx.jsonl_path, fig.line_no);
-            warnings.push(ReaderWarning {
-                message: format!("skipping malformed droid turn figure {loc}\n"),
-            });
-            skipped.push(loc);
+            skip_malformed_figure(ctx.jsonl_path, fig.line_no, skipped, warnings);
             continue;
         };
         let Some(token_usage) = figures_obj.get("tokenUsage").filter(|v| is_record(v)) else {
-            let loc = format!("{}:{}", ctx.jsonl_path, fig.line_no);
-            warnings.push(ReaderWarning {
-                message: format!("skipping malformed droid turn figure {loc}\n"),
-            });
-            skipped.push(loc);
+            skip_malformed_figure(ctx.jsonl_path, fig.line_no, skipped, warnings);
             continue;
         };
 
-        let raw_turn_id = fig
-            .value
-            .get("turnId")
-            .and_then(as_string)
-            .filter(|s| !s.is_empty());
-        let timestamp =
-            resolve_figure_timestamp(fig, parsed, raw_turn_id.as_deref(), ctx.fallback_ts);
-
-        let base_turn_key = raw_turn_id
-            .clone()
-            .unwrap_or_else(|| format!("line-{}", fig.line_no));
-        let count = turn_key_counts.entry(base_turn_key.clone()).or_insert(0);
-        *count += 1;
-        let turn_key = if *count == 1 {
-            base_turn_key
-        } else {
-            format!("{base_turn_key}#{}", *count)
-        };
-
-        match token_usage.get("byModel") {
+        let payload = match token_usage.get("byModel") {
             Some(Value::Object(map)) if !map.is_empty() => {
                 let mut keys: Vec<&String> = map.keys().collect();
                 keys.sort();
@@ -560,14 +540,61 @@ fn parse_figure_events(
                     per_model.push((raw_model.as_str(), tokens, calls));
                 }
                 if malformed {
-                    let loc = format!("{}:{}", ctx.jsonl_path, fig.line_no);
-                    warnings.push(ReaderWarning {
-                        message: format!("skipping malformed droid turn figure {loc}\n"),
-                    });
-                    skipped.push(loc);
+                    skip_malformed_figure(ctx.jsonl_path, fig.line_no, skipped, warnings);
                     continue;
                 }
-                for (i, (raw_model, tokens, calls)) in per_model.into_iter().enumerate() {
+                FigurePayload::Models(per_model)
+            }
+            None | Some(Value::Null) | Some(Value::Object(_)) => {
+                let Some(tokens) = parse_strict_tokens(token_usage) else {
+                    skip_malformed_figure(ctx.jsonl_path, fig.line_no, skipped, warnings);
+                    continue;
+                };
+                FigurePayload::Single(tokens)
+            }
+            Some(_) => {
+                skip_malformed_figure(ctx.jsonl_path, fig.line_no, skipped, warnings);
+                continue;
+            }
+        };
+
+        let raw_turn_id = fig
+            .value
+            .get("turnId")
+            .and_then(as_string)
+            .filter(|s| !s.is_empty());
+        let timestamp = resolve_figure_timestamp(fig, parsed, ctx.fallback_ts);
+        let base_turn_key = raw_turn_id.unwrap_or_else(|| format!("line-{}", fig.line_no));
+        let mut occurrence = turn_key_counts.get(&base_turn_key).copied().unwrap_or(0) + 1;
+        let (turn_key, message_ids) = loop {
+            let candidate = if occurrence == 1 {
+                base_turn_key.clone()
+            } else {
+                format!("{base_turn_key}#{occurrence}")
+            };
+            let ids: Vec<String> = match &payload {
+                FigurePayload::Models(per_model) => per_model
+                    .iter()
+                    .map(|(raw_model, _, _)| format!("turn:{candidate}:{raw_model}"))
+                    .collect(),
+                FigurePayload::Single(_) => vec![format!("turn:{candidate}")],
+            };
+            if !used_turn_keys.contains(&candidate)
+                && ids.iter().all(|id| !emitted_message_ids.contains(id))
+            {
+                break (candidate, ids);
+            }
+            occurrence += 1;
+        };
+        turn_key_counts.insert(base_turn_key, occurrence);
+        used_turn_keys.insert(turn_key.clone());
+        emitted_message_ids.extend(message_ids.iter().cloned());
+
+        match payload {
+            FigurePayload::Models(per_model) => {
+                for (i, ((raw_model, tokens, calls), message_id)) in
+                    per_model.into_iter().zip(message_ids).enumerate()
+                {
                     let normalized = normalize_model(raw_model);
                     let model = if normalized.is_empty() {
                         ctx.fallback_model.to_owned()
@@ -579,7 +606,7 @@ fn parse_figure_events(
                         harness: "droid".to_owned(),
                         timestamp: timestamp.clone(),
                         session_id: ctx.session_id.to_owned(),
-                        message_id: format!("turn:{turn_key}:{raw_model}"),
+                        message_id,
                         // Only the first model split carries turn=true so multi-model
                         // turns never inflate user-turn counts in rollups.
                         turn: i == 0,
@@ -593,21 +620,13 @@ fn parse_figure_events(
                     });
                 }
             }
-            None | Some(Value::Null) | Some(Value::Object(_)) => {
-                let Some(tokens) = parse_strict_tokens(token_usage) else {
-                    let loc = format!("{}:{}", ctx.jsonl_path, fig.line_no);
-                    warnings.push(ReaderWarning {
-                        message: format!("skipping malformed droid turn figure {loc}\n"),
-                    });
-                    skipped.push(loc);
-                    continue;
-                };
+            FigurePayload::Single(tokens) => {
                 add_tokens_saturating(&mut sum_tokens, &tokens);
                 events.push(UsageEvent {
                     harness: "droid".to_owned(),
                     timestamp,
                     session_id: ctx.session_id.to_owned(),
-                    message_id: format!("turn:{turn_key}"),
+                    message_id: message_ids[0].clone(),
                     turn: true,
                     subagent: ctx.subagent,
                     model: ctx.fallback_model.to_owned(),
@@ -618,13 +637,6 @@ fn parse_figure_events(
                     title: None,
                 });
             }
-            Some(_) => {
-                let loc = format!("{}:{}", ctx.jsonl_path, fig.line_no);
-                warnings.push(ReaderWarning {
-                    message: format!("skipping malformed droid turn figure {loc}\n"),
-                });
-                skipped.push(loc);
-            }
         }
     }
 
@@ -634,6 +646,25 @@ fn parse_figure_events(
 struct Entry {
     events: Vec<UsageEvent>,
     modified: i64,
+    skipped: Vec<String>,
+    warnings: Vec<ReaderWarning>,
+}
+
+fn session_start_id_from_jsonl_text(content: &str) -> Option<String> {
+    for raw_line in content.split('\n') {
+        let line = raw_line.trim();
+        if line.is_empty() || !line.contains("\"session_start\"") {
+            continue;
+        }
+        let Ok(stamp) = serde_json::from_str::<JsonlStamp>(line) else {
+            continue;
+        };
+        let stamp = stamp.into_parts();
+        if stamp.kind.as_deref() == Some("session_start") {
+            return stamp.id;
+        }
+    }
+    None
 }
 
 /// Read all droid usage events.
@@ -651,54 +682,50 @@ pub fn read_droid(root: &Path) -> ReaderResult {
 
     let mut by_session: HashMap<String, Entry> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
-    let mut skipped: Vec<String> = Vec::new();
-    let mut warnings: Vec<ReaderWarning> = Vec::new();
+    let mut skipped = Vec::new();
+    let mut warnings = Vec::new();
 
     for (stem, files) in by_stem {
+        let mut entry_skipped = Vec::new();
+        let mut entry_warnings = Vec::new();
         let sidecar = files
             .settings
             .as_deref()
-            .and_then(|f| parse_sidecar(f, &mut skipped, &mut warnings));
+            .and_then(|f| parse_sidecar(f, &mut entry_skipped, &mut entry_warnings));
 
-        let jsonl_text = files
-            .jsonl
+        let jsonl_text =
+            files
+                .jsonl
+                .as_deref()
+                .and_then(|f| match read_text_file(f, MAX_READER_FILE_BYTES) {
+                    Some(text) => Some(text),
+                    None => {
+                        entry_skipped.push(f.to_owned());
+                        entry_warnings.push(ReaderWarning {
+                            message: format!("skipping unreadable droid transcript {f}\n"),
+                        });
+                        None
+                    }
+                });
+
+        let jsonl_session_id = jsonl_text
             .as_deref()
-            .and_then(|f| read_text_file(f, MAX_READER_FILE_BYTES));
-
-        let has_marker = jsonl_text
-            .as_deref()
-            .is_some_and(|t| t.contains(TURN_FIGURES_MARKER));
-
-        if sidecar.is_none() && !has_marker {
-            continue;
-        }
-
-        let parsed_jsonl = if has_marker {
-            let jp = files.jsonl.as_deref().unwrap();
-            let jt = jsonl_text.as_deref().unwrap();
-            Some(scan_jsonl_for_figures(jp, jt, &mut skipped, &mut warnings))
-        } else {
-            None
-        };
-
+            .and_then(session_start_id_from_jsonl_text);
         let stem_name = file_stem_name(&format!("{stem}.jsonl"));
         let session_id = sidecar
             .as_ref()
             .and_then(|s| s.session_id.clone())
-            .or_else(|| {
-                parsed_jsonl
-                    .as_ref()
-                    .and_then(|p| p.session_start_id.clone())
-            })
+            .or(jsonl_session_id)
             .unwrap_or(stem_name);
 
-        let modified = sidecar.as_ref().map(|s| s.modified).unwrap_or_else(|| {
-            files
-                .jsonl
-                .as_deref()
-                .and_then(|f| date_parse_ms(&file_mtime_iso(f)))
-                .unwrap_or(0)
-        });
+        let jsonl_modified = files
+            .jsonl
+            .as_deref()
+            .and_then(|f| date_parse_ms(&file_mtime_iso(f)));
+        let mut modified = sidecar.as_ref().map(|s| s.modified).unwrap_or(0);
+        if let Some(jsonl_modified) = jsonl_modified {
+            modified = modified.max(jsonl_modified);
+        }
 
         if let Some(prior) = by_session.get(&session_id)
             && prior.modified > modified
@@ -706,10 +733,29 @@ pub fn read_droid(root: &Path) -> ReaderResult {
             continue;
         }
 
+        let has_marker = jsonl_text
+            .as_deref()
+            .is_some_and(|t| t.contains(TURN_FIGURES_MARKER));
+        let parsed_jsonl = if has_marker {
+            if let (Some(jp), Some(jt)) = (files.jsonl.as_deref(), jsonl_text.as_deref()) {
+                Some(scan_jsonl_for_figures(
+                    jp,
+                    jt,
+                    &mut entry_skipped,
+                    &mut entry_warnings,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let resolved_model = sidecar
             .as_ref()
             .and_then(|s| s.model.as_deref())
             .map(normalize_model)
+            .filter(|m| !m.is_empty())
             .or_else(|| jsonl_text.as_deref().and_then(model_from_jsonl_text))
             .unwrap_or_else(|| {
                 provider_model(sidecar.as_ref().and_then(|s| s.provider_lock.as_deref()))
@@ -730,47 +776,77 @@ pub fn read_droid(root: &Path) -> ReaderResult {
         let mut session_events = Vec::new();
         let mut sum_fig = TokenCounts::default();
 
-        if let Some(parsed) = &parsed_jsonl
+        if let (Some(parsed), Some(jsonl_path)) = (&parsed_jsonl, files.jsonl.as_deref())
             && !parsed.figures.is_empty()
         {
             let fig_ctx = FigureContext {
-                jsonl_path: files.jsonl.as_deref().unwrap(),
+                jsonl_path,
                 session_id: &session_id,
                 fallback_model: &resolved_model,
                 fallback_ts: &fallback_ts,
                 subagent,
             };
             let (fig_events, fig_sum) =
-                parse_figure_events(&fig_ctx, parsed, &mut skipped, &mut warnings);
+                parse_figure_events(&fig_ctx, parsed, &mut entry_skipped, &mut entry_warnings);
             session_events = fig_events;
             sum_fig = fig_sum;
         }
 
+        if let Some(sc) = sidecar.as_ref() {
+            match sc.token_usage {
+                SidecarUsageState::Invalid => {
+                    if let Some(settings) = files.settings.as_deref() {
+                        entry_skipped.push(settings.to_owned());
+                        entry_warnings.push(ReaderWarning {
+                            message: if session_events.is_empty() {
+                                format!("skipping malformed droid session {settings}\n")
+                            } else {
+                                format!("ignoring malformed droid token usage {settings}\n")
+                            },
+                        });
+                    }
+                }
+                SidecarUsageState::Missing if session_events.is_empty() => {
+                    if let Some(settings) = files.settings.as_deref() {
+                        entry_skipped.push(settings.to_owned());
+                        entry_warnings.push(ReaderWarning {
+                            message: format!("skipping malformed droid session {settings}\n"),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+
         if session_events.is_empty() {
-            if let Some(sc) = sidecar {
+            if let Some(sc) = sidecar.as_ref()
+                && let Some(tokens) = sc.tokens.clone()
+            {
                 session_events.push(UsageEvent {
                     harness: "droid".to_owned(),
-                    timestamp: sc.timestamp,
+                    timestamp: sc.timestamp.clone(),
                     session_id: session_id.clone(),
                     message_id: session_id.clone(),
                     turn: false,
                     subagent,
                     model: resolved_model,
-                    tokens: sc.tokens,
+                    tokens,
                     calls: None,
                     cost_usd: None,
                     workspace: None,
                     title: None,
                 });
             }
-        } else if let Some(sc) = sidecar {
+        } else if let Some(sc) = sidecar.as_ref()
+            && let Some(tokens) = sc.tokens.clone()
+        {
             // Preserve pre-figure cumulative usage (or in-progress unfigured calls)
             // without double-counting the turns already emitted from agent_turn_figures.
-            let residual = saturating_sub_tokens(&sc.tokens, &sum_fig);
+            let residual = saturating_sub_tokens(&tokens, &sum_fig);
             if has_any_tokens(&residual) {
                 session_events.push(UsageEvent {
                     harness: "droid".to_owned(),
-                    timestamp: sc.timestamp,
+                    timestamp: sc.timestamp.clone(),
                     session_id: session_id.clone(),
                     message_id: format!("{session_id}:residual"),
                     turn: false,
@@ -786,6 +862,8 @@ pub fn read_droid(root: &Path) -> ReaderResult {
         }
 
         if session_events.is_empty() {
+            skipped.extend(entry_skipped);
+            warnings.extend(entry_warnings);
             continue;
         }
 
@@ -795,6 +873,8 @@ pub fn read_droid(root: &Path) -> ReaderResult {
                 Entry {
                     events: session_events,
                     modified,
+                    skipped: entry_skipped,
+                    warnings: entry_warnings,
                 },
             )
             .is_none()
@@ -809,7 +889,12 @@ pub fn read_droid(root: &Path) -> ReaderResult {
         .filter_map(|k| by_session.remove(&k))
         .collect();
     entries.sort_by(|a, b| a.modified.cmp(&b.modified));
-    let events = entries.into_iter().flat_map(|e| e.events).collect();
+    let mut events = Vec::new();
+    for entry in entries {
+        events.extend(entry.events);
+        skipped.extend(entry.skipped);
+        warnings.extend(entry.warnings);
+    }
     ReaderResult {
         events,
         skipped,
@@ -820,9 +905,19 @@ pub fn read_droid(root: &Path) -> ReaderResult {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::time::{Duration, UNIX_EPOCH};
 
     use super::super::shared::scratch_dir;
     use super::read_droid;
+
+    fn set_mtime(path: &std::path::Path, seconds: u64) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+    }
 
     #[test]
     fn false_positive_marker_in_message_falls_back_to_sidecar() {
@@ -853,11 +948,11 @@ mod tests {
     }
 
     #[test]
-    fn figure_timestamp_uses_explicit_then_prev_then_answer_then_next_then_sidecar() {
+    fn figure_timestamp_uses_explicit_outcome_answer_prev_next_then_sidecar() {
         let dir = scratch_dir("droid-ts-order");
         fs::write(
             dir.join("s.settings.json"),
-            r#"{"model":"gemini-4-neon","providerLockTimestamp":"2026-12-22T01:00:00.000Z","tokenUsage":{"inputTokens":40,"outputTokens":4}}"#,
+            r#"{"model":"gemini-4-neon","providerLockTimestamp":"2026-12-20T01:00:00.000Z","tokenUsage":{"inputTokens":0,"outputTokens":0}}"#,
         )
         .unwrap();
         fs::write(
@@ -865,21 +960,43 @@ mod tests {
             concat!(
                 r#"{"type":"session_start","id":"s"}"#,
                 "\n",
-                // Before any timestamped message: falls back to next_ts.
                 r#"{"type":"agent_turn_figures","turnId":"t-next","figures":{"tokenUsage":{"inputTokens":10,"outputTokens":1}}}"#,
                 "\n",
-                r#"{"type":"message","id":"m1","timestamp":"2026-12-22T10:00:00.000Z"}"#,
+                r#"{"type":"message","id":"m-answer","timestamp":"2026-12-22T10:00:00.000Z"}"#,
                 "\n",
-                // Explicit timestamp on figure wins over prev_ts.
-                r#"{"type":"agent_turn_figures","turnId":"t-explicit","timestamp":"2026-12-22T11:00:00.000Z","figures":{"tokenUsage":{"inputTokens":10,"outputTokens":1}}}"#,
+                r#"{"type":"message","id":"m-interloper","timestamp":"2026-12-22T10:05:00.000Z"}"#,
                 "\n",
-                // Preceding message timestamp wins over following message timestamp.
+                r#"{"type":"agent_turn_outcome","turnId":"t-answer","answerMessageId":"m-answer"}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","turnId":"t-answer","figures":{"tokenUsage":{"inputTokens":10,"outputTokens":1}}}"#,
+                "\n",
+                r#"{"type":"agent_turn_outcome","turnId":"t-outcome","timestamp":"2026-12-22T11:00:00.000Z","answerMessageId":"m-answer"}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","turnId":"t-outcome","figures":{"tokenUsage":{"inputTokens":10,"outputTokens":1}}}"#,
+                "\n",
+                r#"{"type":"agent_turn_outcome","turnId":"t-explicit","timestamp":"2026-12-22T13:00:00.000Z"}"#,
+                "
+",
+                r#"{"type":"agent_turn_figures","turnId":"t-explicit","timestamp":"2026-12-22T12:00:00.000Z","figures":{"tokenUsage":{"inputTokens":10,"outputTokens":1}}}"#,
+                "\n",
                 r#"{"type":"agent_turn_figures","turnId":"t-prev","figures":{"tokenUsage":{"inputTokens":10,"outputTokens":1}}}"#,
                 "\n",
-                r#"{"type":"message","id":"m2","timestamp":"2026-12-23T09:00:00.000Z"}"#,
+                r#"{"type":"message","id":"m-later","timestamp":"2026-12-23T09:00:00.000Z"}"#,
                 "\n",
-                // Duplicate turnId gets disambiguated.
-                r#"{"type":"agent_turn_figures","turnId":"t-prev","figures":{"tokenUsage":{"inputTokens":10,"outputTokens":1}}}"#,
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("fb.settings.json"),
+            r#"{"model":"gemini-4-neon","providerLockTimestamp":"2026-12-19T01:00:00.000Z","tokenUsage":{"inputTokens":0,"outputTokens":0}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("fb.jsonl"),
+            concat!(
+                r#"{"type":"session_start","id":"fb"}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","turnId":"t-fallback","figures":{"tokenUsage":{"inputTokens":10,"outputTokens":1}}}"#,
                 "\n",
             ),
         )
@@ -887,15 +1004,59 @@ mod tests {
 
         let res = read_droid(&dir);
         assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
-        assert_eq!(res.events.len(), 4);
-        assert_eq!(res.events[0].message_id, "turn:t-next");
+        assert_eq!(res.events.len(), 6);
+        let ts = |id: &str| {
+            res.events
+                .iter()
+                .find(|e| e.message_id == id)
+                .unwrap_or_else(|| panic!("missing {id}"))
+                .timestamp
+                .as_str()
+        };
+        assert_eq!(ts("turn:t-next"), "2026-12-22T10:00:00.000Z");
+        assert_eq!(ts("turn:t-answer"), "2026-12-22T10:00:00.000Z");
+        assert_eq!(ts("turn:t-outcome"), "2026-12-22T11:00:00.000Z");
+        assert_eq!(ts("turn:t-explicit"), "2026-12-22T12:00:00.000Z");
+        assert_eq!(ts("turn:t-prev"), "2026-12-22T12:00:00.000Z");
+        assert_eq!(ts("turn:t-fallback"), "2026-12-19T01:00:00.000Z");
+    }
+
+    #[test]
+    fn duplicate_turn_outcomes_stay_with_their_own_figure() {
+        let dir = scratch_dir("droid-dup-outcome");
+        fs::write(
+            dir.join("s.settings.json"),
+            r#"{"model":"gemini-4-neon","providerLockTimestamp":"2026-12-20T01:00:00.000Z","tokenUsage":{"inputTokens":0,"outputTokens":0}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("s.jsonl"),
+            concat!(
+                r#"{"type":"session_start","id":"s"}"#,
+                "\n",
+                r#"{"type":"message","id":"m1","timestamp":"2026-12-22T10:00:00.000Z"}"#,
+                "\n",
+                r#"{"type":"agent_turn_outcome","turnId":"dup","answerMessageId":"m1"}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","turnId":"dup","figures":{"tokenUsage":{"inputTokens":10,"outputTokens":1}}}"#,
+                "\n",
+                r#"{"type":"message","id":"m2","timestamp":"2026-12-23T10:00:00.000Z"}"#,
+                "\n",
+                r#"{"type":"agent_turn_outcome","turnId":"dup","answerMessageId":"m2"}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","turnId":"dup","figures":{"tokenUsage":{"inputTokens":10,"outputTokens":1}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let res = read_droid(&dir);
+        assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
+        assert_eq!(res.events.len(), 2);
+        assert_eq!(res.events[0].message_id, "turn:dup");
         assert_eq!(res.events[0].timestamp, "2026-12-22T10:00:00.000Z");
-        assert_eq!(res.events[1].message_id, "turn:t-explicit");
-        assert_eq!(res.events[1].timestamp, "2026-12-22T11:00:00.000Z");
-        assert_eq!(res.events[2].message_id, "turn:t-prev");
-        assert_eq!(res.events[2].timestamp, "2026-12-22T10:00:00.000Z");
-        assert_eq!(res.events[3].message_id, "turn:t-prev#2");
-        assert_eq!(res.events[3].timestamp, "2026-12-23T09:00:00.000Z");
+        assert_eq!(res.events[1].message_id, "turn:dup#2");
+        assert_eq!(res.events[1].timestamp, "2026-12-23T10:00:00.000Z");
     }
 
     #[test]
@@ -920,6 +1081,11 @@ mod tests {
         assert_eq!(res.events[0].session_id, "solo-id");
         assert_eq!(res.events[0].model, "gemini-4-neon");
         assert_eq!(res.events[0].timestamp, "2026-12-23T12:00:00.000Z");
+        assert_eq!(res.events[0].message_id, "turn:t1:gemini-4-neon");
+        assert!(res.events[0].turn);
+        assert!(!res.events[0].subagent);
+        assert_eq!(res.events[0].tokens.input, 100);
+        assert_eq!(res.events[0].tokens.output, 20);
         assert_eq!(res.events[0].calls, Some(2));
     }
 
@@ -944,5 +1110,348 @@ mod tests {
         assert_eq!(res.events[0].message_id, "s");
         assert_eq!(res.events[0].tokens.input, 77);
         assert_eq!(res.events[0].tokens.output, 11);
+    }
+
+    #[test]
+    fn residual_saturates_per_counter_and_preserves_subagent() {
+        let dir = scratch_dir("droid-residual-subagent");
+        fs::write(
+            dir.join("s.settings.json"),
+            r#"{"model":"gemini-4-neon","tags":[{"name":"subagent"}],"providerLockTimestamp":"2026-12-22T12:00:00.000Z","tokenUsage":{"inputTokens":10,"outputTokens":5,"cacheReadTokens":5,"cacheCreationTokens":8,"thinkingTokens":2}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("s.jsonl"),
+            concat!(
+                r#"{"type":"session_start","id":"s"}"#,
+                "\n",
+                r#"{"type":"message","id":"m1","timestamp":"2026-12-22T10:00:00.000Z"}"#,
+                "\n",
+                r#"{"type":"agent_turn_outcome","turnId":"t1","answerMessageId":"m1"}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","turnId":"t1","figures":{"tokenUsage":{"inputTokens":20,"outputTokens":3,"cacheReadTokens":2,"cacheCreationTokens":4,"thinkingTokens":3,"byModel":{"gemini-4-neon":{"inputTokens":20,"outputTokens":3,"cacheReadTokens":2,"cacheCreationTokens":4,"thinkingTokens":3,"modelCalls":1}}}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let res = read_droid(&dir);
+        assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
+        assert_eq!(res.events.len(), 2);
+        assert!(res.events.iter().all(|e| e.subagent));
+        let residual = res
+            .events
+            .iter()
+            .find(|e| e.message_id == "s:residual")
+            .unwrap();
+        assert!(!residual.turn);
+        assert_eq!(residual.timestamp, "2026-12-22T12:00:00.000Z");
+        assert_eq!(residual.tokens.input, 0);
+        assert_eq!(residual.tokens.output, 2);
+        assert_eq!(residual.tokens.cache_read, 3);
+        assert_eq!(residual.tokens.cache_write, 4);
+        assert_eq!(residual.tokens.reasoning, 0);
+    }
+
+    #[test]
+    fn sidecar_metadata_survives_missing_or_invalid_token_usage() {
+        let dir = scratch_dir("droid-sidecar-metadata");
+        fs::write(
+            dir.join("missing.settings.json"),
+            r#"{"session_id":"missing-id","model":"claude-opus-5-5","tags":[{"name":"subagent"}],"providerLockTimestamp":"2026-12-20T01:00:00.000Z"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("missing.jsonl"),
+            concat!(
+                r#"{"type":"session_start","id":"missing-id"}"#,
+                "\n",
+                r#"{"type":"message","id":"m1","timestamp":"2026-12-22T10:00:00.000Z"}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","turnId":"t1","figures":{"tokenUsage":{"inputTokens":10,"outputTokens":1}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("invalid.settings.json"),
+            r#"{"session_id":"invalid-id","model":"gemini-4-neon","providerLockTimestamp":"2026-12-20T01:00:00.000Z","tokenUsage":{"inputTokens":-1,"outputTokens":1}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("invalid.jsonl"),
+            concat!(
+                r#"{"type":"session_start","id":"invalid-id"}"#,
+                "\n",
+                r#"{"type":"message","id":"m1","timestamp":"2026-12-22T11:00:00.000Z"}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","turnId":"t1","figures":{"tokenUsage":{"inputTokens":20,"outputTokens":2}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let res = read_droid(&dir);
+        assert_eq!(res.events.len(), 2);
+        assert_eq!(res.warnings.len(), 1, "warnings: {:?}", res.warnings);
+        assert!(
+            res.warnings[0]
+                .message
+                .contains("ignoring malformed droid token usage")
+        );
+        let missing = res
+            .events
+            .iter()
+            .find(|e| e.session_id == "missing-id")
+            .unwrap();
+        assert!(missing.subagent);
+        assert_eq!(missing.model, "claude-opus-5-5");
+        assert_eq!(missing.timestamp, "2026-12-22T10:00:00.000Z");
+        let invalid = res
+            .events
+            .iter()
+            .find(|e| e.session_id == "invalid-id")
+            .unwrap();
+        assert_eq!(invalid.model, "gemini-4-neon");
+        assert_eq!(invalid.tokens.input, 20);
+    }
+
+    #[test]
+    fn unreadable_jsonl_is_diagnosed_and_falls_back_to_sidecar() {
+        let dir = scratch_dir("droid-unreadable-jsonl");
+        fs::write(
+            dir.join("s.settings.json"),
+            r#"{"model":"gemini-4-neon","providerLockTimestamp":"2026-12-22T12:00:00.000Z","tokenUsage":{"inputTokens":77,"outputTokens":11}}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("s.jsonl"), [0xff, 0xfe, 0xfd]).unwrap();
+
+        let res = read_droid(&dir);
+        assert_eq!(res.warnings.len(), 1);
+        assert!(
+            res.warnings[0]
+                .message
+                .contains("skipping unreadable droid transcript")
+        );
+        assert_eq!(res.skipped.len(), 1);
+        assert_eq!(res.events.len(), 1);
+        assert_eq!(res.events[0].message_id, "s");
+        assert_eq!(res.events[0].tokens.input, 77);
+    }
+
+    #[test]
+    fn empty_sidecar_ids_and_models_use_fallbacks() {
+        let dir = scratch_dir("droid-empty-fallbacks");
+        fs::write(
+            dir.join("fallback.settings.json"),
+            r#"{"session_id":"","id":"","model":"","providerLock":"google","providerLockTimestamp":"2026-12-20T01:00:00.000Z","tokenUsage":{"inputTokens":0,"outputTokens":0}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("fallback.jsonl"),
+            concat!(
+                r#"{"type":"message","id":"m1","timestamp":"2026-12-22T10:00:00.000Z"}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","figures":{"tokenUsage":{"inputTokens":10,"outputTokens":1}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let res = read_droid(&dir);
+        assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
+        assert_eq!(res.events.len(), 1);
+        assert_eq!(res.events[0].session_id, "fallback");
+        assert_eq!(res.events[0].model, "gemini-unknown");
+        assert_eq!(res.events[0].message_id, "turn:line-2");
+    }
+
+    #[test]
+    fn malformed_marker_lines_are_diagnosed_without_partial_model_events() {
+        let dir = scratch_dir("droid-malformed-lines");
+        fs::write(
+            dir.join("s.settings.json"),
+            r#"{"model":"gemini-4-neon","providerLockTimestamp":"2026-12-20T01:00:00.000Z","tokenUsage":{"inputTokens":0,"outputTokens":0}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("s.jsonl"),
+            concat!(
+                r#"{"type":"session_start","id":"s"}"#,
+                "\n",
+                r#"{"type":"message","id":"m1","timestamp":"2026-12-22T10:00:00.000Z"}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","turnId":"partial","figures":{"tokenUsage":{"inputTokens":9,"outputTokens":3,"byModel":{"good":{"inputTokens":5,"outputTokens":2},"bad":{"inputTokens":"x","outputTokens":1}}}}}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","turnId":"broken","figures":{"tokenUsage":"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","turnId":"nonobject","figures":{"tokenUsage":{"inputTokens":9,"outputTokens":3,"byModel":"oops"}}}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","figures":{"tokenUsage":{"inputTokens":5,"outputTokens":2}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let res = read_droid(&dir);
+        assert_eq!(res.warnings.len(), 3, "warnings: {:?}", res.warnings);
+        assert_eq!(res.skipped.len(), 3);
+        assert_eq!(res.events.len(), 1);
+        assert_eq!(res.events[0].message_id, "turn:line-6");
+        assert_eq!(res.events[0].tokens.input, 5);
+        assert_eq!(res.events[0].tokens.output, 2);
+    }
+
+    #[test]
+    fn lenient_stamps_keep_timestamps_when_neighboring_fields_have_unexpected_types() {
+        let dir = scratch_dir("droid-lenient-stamps");
+        fs::write(
+            dir.join("s.settings.json"),
+            r#"{"model":"gemini-4-neon","providerLockTimestamp":"2026-12-20T01:00:00.000Z","tokenUsage":{"inputTokens":0,"outputTokens":0}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("s.jsonl"),
+            concat!(
+                r#"{"type":"message","id":42,"turnId":7,"timestamp":"2026-12-22T10:00:00.000Z"}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","figures":{"tokenUsage":{"inputTokens":10,"outputTokens":1}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let res = read_droid(&dir);
+        assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
+        assert_eq!(res.events.len(), 1);
+        assert_eq!(res.events[0].timestamp, "2026-12-22T10:00:00.000Z");
+    }
+
+    #[test]
+    fn turn_key_suffixes_do_not_collide_with_literal_turn_ids() {
+        let dir = scratch_dir("droid-turn-key-collisions");
+        fs::write(
+            dir.join("s.settings.json"),
+            r#"{"model":"gemini-4-neon","providerLockTimestamp":"2026-12-20T01:00:00.000Z","tokenUsage":{"inputTokens":0,"outputTokens":0}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("s.jsonl"),
+            concat!(
+                r#"{"type":"message","id":"m1","timestamp":"2026-12-22T10:00:00.000Z"}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","turnId":"t","figures":{"tokenUsage":{"inputTokens":1,"outputTokens":1}}}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","turnId":"t","figures":{"tokenUsage":{"inputTokens":1,"outputTokens":1}}}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","turnId":"t#2","figures":{"tokenUsage":{"inputTokens":1,"outputTokens":1}}}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","turnId":"x","figures":{"tokenUsage":{"inputTokens":1,"outputTokens":1,"byModel":{"m":{"inputTokens":1,"outputTokens":1}}}}}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","turnId":"x:m","figures":{"tokenUsage":{"inputTokens":1,"outputTokens":1}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let res = read_droid(&dir);
+        assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
+        let mut ids: Vec<&str> = res.events.iter().map(|e| e.message_id.as_str()).collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec!["turn:t", "turn:t#2", "turn:t#2#2", "turn:x:m", "turn:x:m#2"]
+        );
+    }
+
+    #[test]
+    fn duplicate_sessions_keep_only_the_newest_copy_and_its_diagnostics() {
+        let dir = scratch_dir("droid-duplicate-dedup");
+        let old_settings = dir.join("old.settings.json");
+        let old_jsonl = dir.join("old.jsonl");
+        fs::write(
+            &old_settings,
+            r#"{"model":"gemini-4-neon","providerLockTimestamp":"2026-12-20T01:00:00.000Z","tokenUsage":{"inputTokens":100,"outputTokens":10}}"#,
+        )
+        .unwrap();
+        fs::write(
+            &old_jsonl,
+            concat!(
+                r#"{"type":"session_start","id":"shared"}"#,
+                "\n",
+                r#"{"type":"message","id":"m-old","timestamp":"2026-12-20T02:00:00.000Z"}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","turnId":"old-turn","figures":{"tokenUsage":{"inputTokens":5,"outputTokens":1}}}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","turnId":"broken""#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let newer_dir = dir.join("copy");
+        fs::create_dir(&newer_dir).unwrap();
+        let new_settings = newer_dir.join("new.settings.json");
+        let new_jsonl = newer_dir.join("new.jsonl");
+        fs::write(
+            &new_settings,
+            r#"{"model":"gemini-4-neon","providerLockTimestamp":"2026-12-21T01:00:00.000Z","tokenUsage":{"inputTokens":77,"outputTokens":7}}"#,
+        )
+        .unwrap();
+        fs::write(
+            &new_jsonl,
+            concat!(
+                r#"{"type":"session_start","id":"shared"}"#,
+                "\n",
+                r#"{"type":"message","id":"m-new","timestamp":"2026-12-21T02:00:00.000Z"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        set_mtime(&old_settings, 2_000);
+        set_mtime(&old_jsonl, 2_000);
+        set_mtime(&new_settings, 1_000);
+        set_mtime(&new_jsonl, 3_000);
+
+        let res = read_droid(&dir);
+        assert_eq!(res.events.len(), 1, "events: {:?}", res.events);
+        assert_eq!(res.events[0].session_id, "shared");
+        assert_eq!(res.events[0].message_id, "shared");
+        assert_eq!(res.events[0].tokens.input, 77);
+        assert!(res.skipped.is_empty(), "skipped: {:?}", res.skipped);
+        assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
+    }
+
+    #[test]
+    fn missing_turn_ids_and_empty_by_model_use_line_keys_and_top_level_tokens() {
+        let dir = scratch_dir("droid-empty-by-model");
+        fs::write(
+            dir.join("s.settings.json"),
+            r#"{"model":"fallback-model","providerLockTimestamp":"2026-12-20T01:00:00.000Z","tokenUsage":{"inputTokens":12,"outputTokens":2}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("s.jsonl"),
+            concat!(
+                r#"{"type":"session_start","id":"s"}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","timestamp":"2026-12-21T01:00:00.000Z","figures":{"tokenUsage":{"inputTokens":5,"outputTokens":1}}}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","turnId":"t-empty","timestamp":"2026-12-21T02:00:00.000Z","figures":{"tokenUsage":{"inputTokens":7,"outputTokens":1,"byModel":{}}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let res = read_droid(&dir);
+        assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
+        assert_eq!(res.events.len(), 2);
+        assert_eq!(res.events[0].message_id, "turn:line-2");
+        assert_eq!(res.events[0].model, "fallback-model");
+        assert_eq!(res.events[0].tokens.input, 5);
+        assert_eq!(res.events[0].calls, None);
+        assert_eq!(res.events[1].message_id, "turn:t-empty");
+        assert_eq!(res.events[1].model, "fallback-model");
+        assert_eq!(res.events[1].tokens.input, 7);
     }
 }

@@ -132,7 +132,7 @@ The formatting of a start into its key is `to_iso_string`, which allocates and i
 
 ## Readers
 
-Sixteen tests live in `tests/readers.rs`; the mutation and judgement helpers live in `src/readers.rs`.
+Nineteen tests live in `tests/readers.rs`; the mutation and judgement helpers live in `src/readers.rs`.
 The domain is the golden corpus: every `golden/<harness>/<case>/` with an `input-manifest.json`, 99 cases over all forty registered readers, copied into a scratch home and read through the real `Reader::read` with the context the manifest describes, exactly as `crates/skopli-core/tests/conformance.rs` builds it.
 The copy pins every file mtime to 2000-01-01T00:00:00Z, as the conformance sweep and the golden replay script pin the checkout's: a reader that consults mtimes (trae anchors naive timestamps on the file mtime) sees the same evidence on every machine, and a golden case never depends on when it was checked out.
 Nothing in the expectations comes from the reader under test: the token classes come from the cell names in the harness's own files, the event counts from `expected-events.json`, the timestamp grammar from the shared parser.
@@ -146,13 +146,15 @@ A reader may return an event whose timestamp no longer parses; when it does, the
 - Every file, JSON or not, replaced by the empty file, its first byte, its first half, all but its last byte, a lone `{`, and five bytes of binary.
 
 `token_cells_reach_their_own_event_field` is the mapping check.
-A token cell is a leaf whose name says which counter it is (`input`/`prompt`/`cachemiss`, `output`/`completion`/`candidates`, `cache` split into a write when the path says `write` or `creat` and into the 1h write when the leaf says `1h`, otherwise a read, `reason`/`thought`); a leaf named `tokens` takes its parent's name (`input.tokens`), and cells whose path says `total`, `cost` or `price` are derived and skipped.
+A token cell is a leaf whose name says which counter it is (`input`/`prompt`/`cachemiss`, `output`/`completion`/`candidates`, `cache` split into a write when the path says `write` or `creat` and into the 1h write when the leaf says `1h`, otherwise a read, or a reasoning name through `reason`, `thought` or a `think` name containing `token`); a leaf named `tokens` takes its parent's name (`input.tokens`), and cells whose path says `total`, `cost`, `price` or `duration` are derived or non-token measurements and skipped.
 A cell is live when removing its record (the deepest array element on its path, or the whole document) changes the events; inert cells are skipped and counted.
 For each live cell the check bumps the cell by one, keeping any sibling `total` consistent so a reader that reads the total to decide whether the input includes cached tokens keeps its reading, and overwrites the cell with text.
 The check compares events one by one, not their sums: `Outcome` holds every event's identity (timestamp, session, message and model, the fields the reader emits) with its counters, sorted by identity because readers that walk hash maps emit in no fixed order.
 The bump must change exactly one event, which keeps its identity, surface exactly one event the reader had dropped as all-zero, or remove exactly one event while raising a diagnostic; every other event must be byte-identical before and after.
 A bump that changes two events, moves a record to a new identity, or takes a second event away with the one it turns into a diagnostic is a cross-event attribution; one that removes an event without a diagnostic is a silent drop.
-The one exception is a cumulative cell: a reader that books each restatement as the delta from the previous one (fx's v2 session log) may move the bumped record's own counter by one and the next record's by minus one, both keeping their identities, and nothing else.
+Two exceptions cover cells whose counters are restated or split.
+A cumulative cell: a reader that books each restatement as the delta from the previous one (fx's v2 session log) may move the bumped record's own counter by one and the next record's by minus one inside the same session, both keeping their identities, and nothing else.
+A Droid turn cell may move its own counter by one while the same session's `<session>:residual` event moves the same counter by minus one; when that residual held exactly that one token, the residual event may disappear.
 Within the one changed event the bump must move the class's own counter (`input`, `output`, `cacheRead`, `cacheWrite`, `cacheWrite1h` or `reasoning`, one class per counter) by exactly one, may also move the one counter readers derive by subtracting that class (`input` for a cache cell, since `prompt` includes cached tokens; `output` for a reasoning cell, since `completion` includes reasoning) by exactly minus one, and may move nothing else.
 A bump that moves any other counter, moves the derived counter the wrong way, or leaves the own counter unmoved is a dimension swap; one that moves the own counter by anything but one is a scaling; one that moves nothing and raises nothing is an ignored cell.
 `a_cumulative_cell_moves_its_event_and_the_next_in_opposite_directions` pins the exception on literal outcomes: plus one and minus one on the same counter passes, the same on two counters or with a third event touched is a cross-event attribution.
@@ -174,7 +176,7 @@ Three literal tables in the test keep the check honest:
 
 - One mutation per run: a single cell replaced or a single file damaged, never two at once.
 - 407,230 damaged inputs across the 99 cases, summed over the eleven totality tests, 254 of which leave the reader with an unusable timestamp that the wire read drops.
-- 3,910 live token cell mutations over 32 readers, 946 inert cells skipped, 37 ignored-by-design entries exercised, 0 known silent drops reproduced.
+- 4,004 live token cell mutations over 32 readers, 960 inert cells skipped, 44 ignored-by-design entries exercised, 0 known silent drops reproduced.
 - Files the readers open through other means (SQLite databases, zstd streams) get only the byte-level damage, since they hold no JSON leaves to shift.
 
 Not covered: the token mapping of the eight readers in `NO_MAPPING_COVERAGE` (`cherrystudio`, `goose`, `hermes`, `kilo`, `kiro` and `zed` read SQLite only; `roo` and `kilocode` keep their counters inside a JSON string in `ui_messages.json`, which the leaf walk does not enter), two faults in one record, faults in file names or directory structure, records the golden case does not contain, readers' handling of a cell type they never see in the corpus, and the exact diagnostic text.

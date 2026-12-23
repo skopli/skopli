@@ -54,6 +54,7 @@ A hand-shaped fixture with no real neighbour stays until a real capture exists; 
 | droid | basic | not captured | hand-shaped sessions covering the `settings.json` fallback and broken-settings paths | droid/openai-chat, droid/openai-responses, droid/anthropic-messages |
 | droid | openai-chat | captured | real multi-turn session, see the case README | this case |
 | droid | openai-responses | captured | real multi-turn session, see the case README | this case |
+| droid | turn-figures | not captured | hand-shaped sessions covering authoritative per-turn figures, multi-model and single-model usage, residuals, malformed figures and subagent tags | none until a CLI 1.38+ capture exists |
 | fx | basic | not captured | hand-shaped `usage-v2.json` sidecars, the older layout | fx/openai-chat |
 | fx | openai-chat | captured | real multi-turn session, see the case README | this case |
 | gajae | anthropic-messages | captured | real multi-turn session, see the case README | this case |

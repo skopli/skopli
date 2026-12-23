@@ -173,18 +173,36 @@ fn parse_line(
         _ => None,
     };
     let cache_write1h = raw_write1h.filter(|&n| n >= 0.0);
+    let reasoning = match usage.get("output_tokens_details") {
+        None => Some(0.0),
+        Some(details) if is_record(details) => match details.get("thinking_tokens") {
+            None => Some(0.0),
+            Some(v) => finite_number(v),
+        },
+        Some(_) => None,
+    };
 
-    let (model, timestamp, input, output, cache_read, cache_write) =
-        match (model, timestamp, input, output, cache_read, cache_write) {
-            (Some(m), Some(t), Some(i), Some(o), Some(cr), Some(cw)) => (m, t, i, o, cr, cw),
-            _ => {
-                return ParseOutcome {
-                    event: None,
-                    role: LineRole::Assistant,
-                    malformed: true,
-                };
-            }
-        };
+    let (model, timestamp, input, output, cache_read, cache_write, reasoning) = match (
+        model,
+        timestamp,
+        input,
+        output,
+        cache_read,
+        cache_write,
+        reasoning,
+    ) {
+        (Some(m), Some(t), Some(i), Some(o), Some(cr), Some(cw), Some(r)) => {
+            (m, t, i, o, cr, cw, r)
+        }
+        _ => {
+            return ParseOutcome {
+                event: None,
+                role: LineRole::Assistant,
+                malformed: true,
+            };
+        }
+    };
+    let reasoning = reasoning.max(0.0);
     // When the provider answered in OpenAI chat shape, CodeBuddy copies
     // `prompt_tokens` (which includes the cached prefix) into `input_tokens`;
     // the raw usage kept next to it says so, and the cached part is booked once.
@@ -222,11 +240,11 @@ fn parse_line(
         model,
         tokens: TokenCounts {
             input: input as u64,
-            output: output as u64,
+            output: (output - reasoning).max(0.0) as u64,
             cache_read: cache_read as u64,
             cache_write: cache_write as u64,
             cache_write1h: cache_write1h.map(|n| n as u64),
-            reasoning: 0,
+            reasoning: reasoning as u64,
         },
         calls: None,
         cost_usd,

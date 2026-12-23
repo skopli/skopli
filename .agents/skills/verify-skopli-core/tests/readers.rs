@@ -199,26 +199,6 @@ const IGNORED_BY_DESIGN: &[(&str, &str, &str)] = &[
         "skill-scoped subset restating part of figures.tokenUsage, which is read",
     ),
     (
-        "droid",
-        "figures.tokenUsage.inputTokens=",
-        "turn totals restate the per-model byModel rows, which are read",
-    ),
-    (
-        "droid",
-        "figures.tokenUsage.outputTokens=",
-        "turn totals restate the per-model byModel rows, which are read",
-    ),
-    (
-        "droid",
-        "figures.tokenUsage.cacheCreationTokens=",
-        "turn totals restate the per-model byModel rows, which are read",
-    ),
-    (
-        "droid",
-        "figures.tokenUsage.cacheReadTokens=",
-        "turn totals restate the per-model byModel rows, which are read",
-    ),
-    (
         "pi",
         "usage.cost.",
         "dollar costs named after the counters they price",
@@ -385,6 +365,67 @@ const IGNORED_BY_DESIGN: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// Droid turn totals are redundant only when their record also carries the
+/// per-model rows the reader prefers. Without a non-empty `byModel` object the
+/// same cells are authoritative and must face mutation checks.
+const DROID_BY_MODEL_TOTALS: &[(&str, &str, &str)] = &[
+    (
+        "droid",
+        "figures.tokenUsage.inputTokens=",
+        "turn totals restate the per-model byModel rows, which are read",
+    ),
+    (
+        "droid",
+        "figures.tokenUsage.outputTokens=",
+        "turn totals restate the per-model byModel rows, which are read",
+    ),
+    (
+        "droid",
+        "figures.tokenUsage.cacheCreationTokens=",
+        "turn totals restate the per-model byModel rows, which are read",
+    ),
+    (
+        "droid",
+        "figures.tokenUsage.cacheReadTokens=",
+        "turn totals restate the per-model byModel rows, which are read",
+    ),
+    (
+        "droid",
+        "figures.tokenUsage.thinkingTokens=",
+        "turn totals restate the per-model byModel rows, which are read",
+    ),
+];
+
+fn ignored_by_design(
+    harness: &str,
+    cell: &str,
+    n: i64,
+    doc: &Doc,
+) -> Option<&'static (&'static str, &'static str, &'static str)> {
+    let path_value = format!("{cell}={n}");
+    if let Some(entry) = IGNORED_BY_DESIGN
+        .iter()
+        .find(|(h, c, _)| *h == harness && path_value.contains(c))
+    {
+        return Some(entry);
+    }
+    let restated_by_model = harness == "droid"
+        && doc
+            .value
+            .get("figures")
+            .and_then(|f| f.get("tokenUsage"))
+            .and_then(|u| u.get("byModel"))
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty());
+    if restated_by_model {
+        DROID_BY_MODEL_TOTALS
+            .iter()
+            .find(|(h, c, _)| *h == harness && path_value.contains(c))
+    } else {
+        None
+    }
+}
+
 /// Readers whose golden input holds no token cell the mapping check can
 /// reach: SQLite databases, or counters inside a JSON string. The check fails
 /// when this list and the set of readers with no live mutation differ.
@@ -458,10 +499,7 @@ fn token_cells_reach_their_own_event_field() {
                         continue;
                     }
                     let cell = leaf.join(".");
-                    if let Some(entry) = IGNORED_BY_DESIGN
-                        .iter()
-                        .find(|(h, c, _)| *h == case.harness && format!("{cell}={n}").contains(c))
-                    {
+                    if let Some(entry) = ignored_by_design(&case.harness, &cell, n, &doc) {
                         designed.insert(*entry);
                         continue;
                     }
@@ -528,7 +566,7 @@ fn token_cells_reach_their_own_event_field() {
             ));
         }
     }
-    for entry in IGNORED_BY_DESIGN {
+    for entry in IGNORED_BY_DESIGN.iter().chain(DROID_BY_MODEL_TOTALS.iter()) {
         if !designed.contains(entry) {
             failures.push((
                 "ignored-by-design entry matched no cell".to_owned(),
@@ -586,7 +624,7 @@ fn a_cumulative_cell_moves_its_event_and_the_next_in_opposite_directions() {
     let event = |n: u8, input: i128, output: i128| {
         let id = format!("e{n}");
         (
-            (id.clone(), id.clone(), id.clone(), id),
+            (id.clone(), "s".to_owned(), id.clone(), id),
             [input, output, 0, 0, 0, 0],
         )
     };
@@ -660,6 +698,135 @@ fn a_turn_bump_may_offset_only_its_own_session_residual() {
             ev("t2", "s1", "turn:b", 19),
         ])),
         Err("cross-event attribution")
+    );
+
+    let evc = |ts: &str, sess: &str, msg: &str, counts: [i128; 6]| {
+        (
+            (
+                ts.to_owned(),
+                sess.to_owned(),
+                msg.to_owned(),
+                "m".to_owned(),
+            ),
+            counts,
+        )
+    };
+    let counter_base = outcome(&[
+        evc("t0", "s1", "s1:residual", [50, 1, 0, 0, 0, 0]),
+        evc("t1", "s1", "turn:a", [10, 0, 0, 0, 0, 0]),
+    ]);
+    let wrong_counter = outcome(&[
+        evc("t0", "s1", "s1:residual", [50, 0, 0, 0, 0, 0]),
+        evc("t1", "s1", "turn:a", [11, 0, 0, 0, 0, 0]),
+    ]);
+    assert_eq!(
+        judge_bump(TokenClass::Input, &counter_base, &wrong_counter).map_err(|f| f.0),
+        Err("cross-event attribution")
+    );
+
+    let third_changed = outcome(&[
+        ev("t0", "s1", "s1:residual", 49),
+        ev("t1", "s1", "turn:a", 11),
+        ev("t2", "s1", "turn:b", 21),
+    ]);
+    let pair_base = outcome(&[
+        ev("t0", "s1", "s1:residual", 50),
+        ev("t1", "s1", "turn:a", 10),
+        ev("t2", "s1", "turn:b", 20),
+    ]);
+    assert_eq!(
+        judge_bump(TokenClass::Input, &pair_base, &third_changed).map_err(|f| f.0),
+        Err("cross-event attribution")
+    );
+}
+
+#[test]
+fn token_cell_names_classify_droid_reasoning() {
+    let path = ["figures", "tokenUsage", "thinkingTokens"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(TokenClass::of(&path), Some(TokenClass::Reasoning));
+}
+
+#[test]
+fn residual_bump_oracles_cover_disappearance_and_cross_session_offsets() {
+    let ev = |ts: &str, sess: &str, msg: &str, input: i128| {
+        (
+            (
+                ts.to_owned(),
+                sess.to_owned(),
+                msg.to_owned(),
+                "m".to_owned(),
+            ),
+            [input, 0, 0, 0, 0, 0],
+        )
+    };
+    let outcome = |events: &[(Identity, [i128; 6])]| Outcome {
+        events: events.to_vec(),
+        diagnostics: 0,
+    };
+    let base = outcome(&[
+        ev("t0", "s1", "s1:residual", 1),
+        ev("t1", "s1", "turn:a", 10),
+    ]);
+    let kind = |bumped: &Outcome| judge_bump(TokenClass::Input, &base, bumped).map_err(|f| f.0);
+    assert_eq!(kind(&outcome(&[ev("t1", "s1", "turn:a", 11)])), Ok(()));
+    let two_base = outcome(&[
+        ev("t0", "s1", "s1:residual", 2),
+        ev("t1", "s1", "turn:a", 10),
+    ]);
+    let two_vanished = outcome(&[ev("t1", "s1", "turn:a", 11)]);
+    assert_eq!(
+        judge_bump(TokenClass::Input, &two_base, &two_vanished).map_err(|f| f.0),
+        Err("cross-event attribution")
+    );
+
+    let cross_base = outcome(&[
+        ev("t0", "s1", "s1:residual", 50),
+        ev("t1", "s2", "turn:a", 10),
+    ]);
+    let cross = outcome(&[
+        ev("t0", "s1", "s1:residual", 49),
+        ev("t1", "s2", "turn:a", 11),
+    ]);
+    assert_eq!(
+        judge_bump(TokenClass::Input, &cross_base, &cross).map_err(|f| f.0),
+        Err("cross-event attribution")
+    );
+
+    let reverse_cross = outcome(&[
+        ev("t0", "s1", "s1:residual", 51),
+        ev("t1", "s2", "turn:a", 9),
+    ]);
+    assert_eq!(
+        judge_bump(TokenClass::Input, &cross_base, &reverse_cross).map_err(|f| f.0),
+        Err("cross-event attribution")
+    );
+
+    let wide_cross_base = outcome(&[
+        ev("t0", "s1", "s1:residual", 50),
+        ev("tm", "sx", "turn:unchanged", 5),
+        ev("t1", "s2", "turn:a", 10),
+    ]);
+    let wide_cross = outcome(&[
+        ev("t0", "s1", "s1:residual", 49),
+        ev("tm", "sx", "turn:unchanged", 5),
+        ev("t1", "s2", "turn:a", 11),
+    ]);
+    assert_eq!(
+        judge_bump(TokenClass::Input, &wide_cross_base, &wide_cross).map_err(|f| f.0),
+        Err("cross-event attribution")
+    );
+
+    let zero_base = outcome(&[ev("t1", "s1", "turn:a", 10)]);
+    let emerged = outcome(&[
+        ev("t0", "s1", "s1:residual", 1),
+        ev("t1", "s1", "turn:a", 10),
+    ]);
+    assert_eq!(
+        judge_bump(TokenClass::Input, &zero_base, &emerged).map_err(|f| f.0),
+        Ok(())
     );
 }
 
