@@ -133,7 +133,7 @@ The formatting of a start into its key is `to_iso_string`, which allocates and i
 ## Readers
 
 Nineteen tests live in `tests/readers.rs`; the mutation and judgement helpers live in `src/readers.rs`.
-The domain is the golden corpus: every `golden/<harness>/<case>/` with an `input-manifest.json`, 99 cases over all forty registered readers, copied into a scratch home and read through the real `Reader::read` with the context the manifest describes, exactly as `crates/skopli-core/tests/conformance.rs` builds it.
+The domain is the golden corpus: every `golden/<harness>/<case>/` with an `input-manifest.json`, 100 cases over all forty registered readers, copied into a scratch home and read through the real `Reader::read` with the context the manifest describes, exactly as `crates/skopli-core/tests/conformance.rs` builds it.
 The copy pins every file mtime to 2000-01-01T00:00:00Z, as the conformance sweep and the golden replay script pin the checkout's: a reader that consults mtimes (trae anchors naive timestamps on the file mtime) sees the same evidence on every machine, and a golden case never depends on when it was checked out.
 Nothing in the expectations comes from the reader under test: the token classes come from the cell names in the harness's own files, the event counts from `expected-events.json`, the timestamp grammar from the shared parser.
 
@@ -146,7 +146,7 @@ A reader may return an event whose timestamp no longer parses; when it does, the
 - Every file, JSON or not, replaced by the empty file, its first byte, its first half, all but its last byte, a lone `{`, and five bytes of binary.
 
 `token_cells_reach_their_own_event_field` is the mapping check.
-A token cell is a leaf whose name says which counter it is (`input`/`prompt`/`cachemiss`, `output`/`completion`/`candidates`, `cache` split into a write when the path says `write` or `creat` and into the 1h write when the leaf says `1h`, otherwise a read, or a reasoning name through `reason`, `thought` or a `think` name containing `token`); a leaf named `tokens` takes its parent's name (`input.tokens`), and cells whose path says `total`, `cost`, `price` or `duration` are derived or non-token measurements and skipped.
+A token cell is a leaf whose name says which counter it is (`input`/`prompt`/`cachemiss`, `output`/`completion`/`candidates`, `cache` split into a write when the path says `write` or `creat` and into the 1h write when the leaf says `1h`, otherwise a read, or a reasoning name through `reason`, `thought` or a thinking token name); a leaf named `tokens` takes its parent's name (`input.tokens` or `thinking.tokens`), and cells whose path says `total`, `cost`, `price` or `duration` are derived or non-token measurements and skipped.
 A cell is live when removing its record (the deepest array element on its path, or the whole document) changes the events; inert cells are skipped and counted.
 For each live cell the check bumps the cell by one, keeping any sibling `total` consistent so a reader that reads the total to decide whether the input includes cached tokens keeps its reading, and overwrites the cell with text.
 The check compares events one by one, not their sums: `Outcome` holds every event's identity (timestamp, session, message and model, the fields the reader emits) with its counters, sorted by identity because readers that walk hash maps emit in no fixed order.
@@ -159,12 +159,15 @@ Within the one changed event the bump must move the class's own counter (`input`
 A bump that moves any other counter, moves the derived counter the wrong way, or leaves the own counter unmoved is a dimension swap; one that moves the own counter by anything but one is a scaling; one that moves nothing and raises nothing is an ignored cell.
 `a_cumulative_cell_moves_its_event_and_the_next_in_opposite_directions` pins the exception on literal outcomes: plus one and minus one on the same counter passes, the same on two counters or with a third event touched is a cross-event attribution.
 `a_diagnostic_excuses_one_vanished_event_only` pins the judge itself on literal outcomes: one vanished event with a diagnostic passes, the same without a diagnostic is a silent drop, and two vanished events or one vanished plus one altered event behind a single diagnostic are cross-event attributions.
+`a_turn_bump_may_offset_only_its_own_session_residual` and `residual_bump_oracles_cover_disappearance_and_cross_session_offsets` pin the residual exception, including disappearance, emergence, duplicate identities, diagnosed removal and cross-session rejection.
+`token_cell_names_classify_reasoning` pins positive reasoning names and negative duration, level and total names.
 The text overwrite may keep or drop the record, but a drop must raise a diagnostic.
-Three literal tables in the test keep the check honest:
+Four literal tables in the test keep the check honest:
 
 - `IGNORED_BY_DESIGN` names the live cells a reader reads around on purpose, each with the reason from the reader's own documentation (amp per-message usage behind a ledger, the claude 5m split, the one negative claude 1h split that the reader drops as absent, the deepseek chunk sample, the fx snapshot totals, prime child usage, the reasonix prompt totals (sidecar, telemetry and stats ledger), and from the real captures: context and output limits named like counters, running session totals and restated usage beside the counters that are read, dollar costs named after the counters they price, turn and prompt ordinals, and the jcode provider-native input whose cache-inclusive total is read instead).
   A row matches on `path=value`, so the negative-split row matches only the negative cell and the positive 1h cells are checked.
   An entry that matches no cell fails the check, so the list cannot outlive the corpus.
+- `DROID_BY_MODEL_TOTALS` names the top-level Droid turn totals restated by nonempty per-model rows; entries apply only to `agent_turn_figures` documents and match from the start of `path=value`, so the no-per-model path and the per-model cells themselves remain checked.
 - `KNOWN_SILENT_DROPS` names the findings the check makes in the product today (below).
   An entry that stops reproducing fails the check, so the list cannot outlive its fix.
 - `NO_MAPPING_COVERAGE` names the readers whose golden input holds no token cell the check can reach.
@@ -175,7 +178,7 @@ Three literal tables in the test keep the check honest:
 ### Bounds
 
 - One mutation per run: a single cell replaced or a single file damaged, never two at once.
-- 407,230 damaged inputs across the 99 cases, summed over the eleven totality tests, 254 of which leave the reader with an unusable timestamp that the wire read drops.
+- 409,002 damaged inputs across the 100 cases, summed over the eleven totality tests.
 - 4,004 live token cell mutations over 32 readers, 960 inert cells skipped, 44 ignored-by-design entries exercised, 0 known silent drops reproduced.
 - Files the readers open through other means (SQLite databases, zstd streams) get only the byte-level damage, since they hold no JSON leaves to shift.
 
@@ -224,7 +227,7 @@ Marker files are one empty line, so a reader opening one meets a real, empty rec
 The Rust detector runs over the same homes and must claim no harness from any of them, since an empty marker holds no record; so on every enumerated layout the Rust verdict is a subset of the TypeScript one.
 
 `rust_and_typescript_agree_on_golden_homes` copies every golden case to the default root its reader resolves with no environment override (`DEFAULT_ROOTS`, read off each reader's root resolver), one home per case plus one home holding all of them, and requires both detectors to report exactly that case's harness alone and exactly the set of all harnesses together.
-Each home whose Linux root has a sibling on another operating system (`SIBLING_ROOTS`: the three other VS Code `globalStorage` roots, the macOS roots of CherryStudio, goose, kiro and Zed, the Block goose root and the Linux amazon-q root of kiro) is copied again with the tree moved to that sibling, 119 homes in total, 19 of them relocated to a sibling, and must detect the same way; a sibling no golden home holds fails the check so the list cannot drift.
+Each home whose Linux root has a sibling on another operating system (`SIBLING_ROOTS`: the three other VS Code `globalStorage` roots, the macOS roots of CherryStudio, goose, kiro and Zed, the Block goose root and the Linux amazon-q root of kiro) is copied again with the tree moved to that sibling, 120 homes in total, 19 of them relocated to a sibling, and must detect the same way; a sibling no golden home holds fails the check so the list cannot drift.
 This is the agreement check between the two detectors: the TypeScript probe sees a marker where the Rust reader yields an event, for every harness and every root, and neither sees anything else.
 
 `recorded_homes_probe_every_harness_that_yields_events` replays recorded homes read-only when `SKOPLI_VERIFY_HOMES` names a directory of `<harness>/<endpoint>/` homes.

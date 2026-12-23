@@ -172,11 +172,10 @@ struct SessionFiles {
     jsonl: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SidecarUsageState {
+enum SidecarTokens {
     Missing,
     Invalid,
-    Valid,
+    Valid(TokenCounts),
 }
 
 struct SidecarData {
@@ -186,8 +185,7 @@ struct SidecarData {
     model: Option<String>,
     provider_lock: Option<String>,
     subagent: bool,
-    tokens: Option<TokenCounts>,
-    token_usage: SidecarUsageState,
+    tokens: SidecarTokens,
 }
 
 #[derive(Deserialize)]
@@ -244,13 +242,13 @@ fn parse_sidecar(
         return None;
     }
 
-    let (tokens, token_usage) = match raw.get("tokenUsage") {
-        None | Some(Value::Null) => (None, SidecarUsageState::Missing),
+    let tokens = match raw.get("tokenUsage") {
+        None | Some(Value::Null) => SidecarTokens::Missing,
         Some(usage) if is_record(usage) => match parse_strict_tokens(usage) {
-            Some(tokens) => (Some(tokens), SidecarUsageState::Valid),
-            None => (None, SidecarUsageState::Invalid),
+            Some(tokens) => SidecarTokens::Valid(tokens),
+            None => SidecarTokens::Invalid,
         },
-        Some(_) => (None, SidecarUsageState::Invalid),
+        Some(_) => SidecarTokens::Invalid,
     };
     let session_id = raw
         .get("session_id")
@@ -276,7 +274,6 @@ fn parse_sidecar(
         provider_lock,
         subagent,
         tokens,
-        token_usage,
     })
 }
 
@@ -411,8 +408,7 @@ fn scan_jsonl_for_figures(
                         let turn_id = value.get("turnId").and_then(non_empty_string);
                         let outcome = turn_id
                             .as_ref()
-                            .and_then(|tid| outcomes_by_turn.get(tid))
-                            .cloned();
+                            .and_then(|tid| outcomes_by_turn.remove(tid));
                         let explicit_ts = value.get("timestamp").and_then(parse_timestamp_to_iso);
                         figures.push(RawFigure {
                             line_no,
@@ -793,8 +789,8 @@ pub fn read_droid(root: &Path) -> ReaderResult {
         }
 
         if let Some(sc) = sidecar.as_ref() {
-            match sc.token_usage {
-                SidecarUsageState::Invalid => {
+            match &sc.tokens {
+                SidecarTokens::Invalid => {
                     if let Some(settings) = files.settings.as_deref() {
                         entry_skipped.push(settings.to_owned());
                         entry_warnings.push(ReaderWarning {
@@ -806,7 +802,7 @@ pub fn read_droid(root: &Path) -> ReaderResult {
                         });
                     }
                 }
-                SidecarUsageState::Missing if session_events.is_empty() => {
+                SidecarTokens::Missing if session_events.is_empty() => {
                     if let Some(settings) = files.settings.as_deref() {
                         entry_skipped.push(settings.to_owned());
                         entry_warnings.push(ReaderWarning {
@@ -820,7 +816,7 @@ pub fn read_droid(root: &Path) -> ReaderResult {
 
         if session_events.is_empty() {
             if let Some(sc) = sidecar.as_ref()
-                && let Some(tokens) = sc.tokens.clone()
+                && let SidecarTokens::Valid(tokens) = &sc.tokens
             {
                 session_events.push(UsageEvent {
                     harness: "droid".to_owned(),
@@ -830,7 +826,7 @@ pub fn read_droid(root: &Path) -> ReaderResult {
                     turn: false,
                     subagent,
                     model: resolved_model,
-                    tokens,
+                    tokens: tokens.clone(),
                     calls: None,
                     cost_usd: None,
                     workspace: None,
@@ -838,11 +834,11 @@ pub fn read_droid(root: &Path) -> ReaderResult {
                 });
             }
         } else if let Some(sc) = sidecar.as_ref()
-            && let Some(tokens) = sc.tokens.clone()
+            && let SidecarTokens::Valid(tokens) = &sc.tokens
         {
             // Preserve pre-figure cumulative usage (or in-progress unfigured calls)
             // without double-counting the turns already emitted from agent_turn_figures.
-            let residual = saturating_sub_tokens(&tokens, &sum_fig);
+            let residual = saturating_sub_tokens(tokens, &sum_fig);
             if has_any_tokens(&residual) {
                 session_events.push(UsageEvent {
                     harness: "droid".to_owned(),
@@ -859,12 +855,6 @@ pub fn read_droid(root: &Path) -> ReaderResult {
                     title: None,
                 });
             }
-        }
-
-        if session_events.is_empty() {
-            skipped.extend(entry_skipped);
-            warnings.extend(entry_warnings);
-            continue;
         }
 
         if by_session
@@ -932,7 +922,24 @@ mod tests {
             concat!(
                 r#"{"type":"session_start","id":"sess"}"#,
                 "\n",
-                r#"{"type":"message","id":"m1","timestamp":"2026-12-23T15:09:12.000Z","message":{"role":"user","content":[{"type":"text","text":"inspect \"agent_turn_figures\" semantics"}]}}"#,
+                r#"{"type":"message","id":"m1","timestamp":"2026-12-23T15:09:12.000Z","agent_turn_figures":"mentioned","message":{"role":"user","content":[{"type":"text","text":"inspect marker semantics"}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("fp.settings.json"),
+            r#"{"model":"gemini-4-neon","providerLockTimestamp":"2026-12-23T15:00:00.000Z","tokenUsage":{"inputTokens":0,"outputTokens":0}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("fp.jsonl"),
+            concat!(
+                r#"{"type":"session_start","id":"fp"}"#,
+                "\n",
+                r#"{"type":"message","id":"mfp","timestamp":"2026-12-23T15:20:00.000Z","agent_turn_figures":"mentioned","message":{"role":"user","content":[{"type":"text","text":"inspect marker semantics"}]}}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","turnId":"real","figures":{"tokenUsage":{"inputTokens":10,"outputTokens":2}}}"#,
                 "\n",
             ),
         )
@@ -941,10 +948,16 @@ mod tests {
         let res = read_droid(&dir);
         assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
         assert!(res.skipped.is_empty());
-        assert_eq!(res.events.len(), 1);
-        assert_eq!(res.events[0].message_id, "sess");
-        assert_eq!(res.events[0].tokens.input, 184696);
-        assert_eq!(res.events[0].timestamp, "2026-12-23T15:09:10.123Z");
+        assert_eq!(res.events.len(), 2);
+        let event = |id: &str| {
+            res.events
+                .iter()
+                .find(|e| e.message_id == id)
+                .unwrap_or_else(|| panic!("missing {id}"))
+        };
+        assert_eq!(event("sess").tokens.input, 184696);
+        assert_eq!(event("sess").timestamp, "2026-12-23T15:09:10.123Z");
+        assert_eq!(event("turn:real").timestamp, "2026-12-23T15:20:00.000Z");
     }
 
     #[test]
@@ -975,8 +988,7 @@ mod tests {
                 r#"{"type":"agent_turn_figures","turnId":"t-outcome","figures":{"tokenUsage":{"inputTokens":10,"outputTokens":1}}}"#,
                 "\n",
                 r#"{"type":"agent_turn_outcome","turnId":"t-explicit","timestamp":"2026-12-22T13:00:00.000Z"}"#,
-                "
-",
+                "\n",
                 r#"{"type":"agent_turn_figures","turnId":"t-explicit","timestamp":"2026-12-22T12:00:00.000Z","figures":{"tokenUsage":{"inputTokens":10,"outputTokens":1}}}"#,
                 "\n",
                 r#"{"type":"agent_turn_figures","turnId":"t-prev","figures":{"tokenUsage":{"inputTokens":10,"outputTokens":1}}}"#,
@@ -1046,17 +1058,23 @@ mod tests {
                 "\n",
                 r#"{"type":"agent_turn_figures","turnId":"dup","figures":{"tokenUsage":{"inputTokens":10,"outputTokens":1}}}"#,
                 "\n",
+                r#"{"type":"message","id":"m3","timestamp":"2026-12-24T10:00:00.000Z"}"#,
+                "\n",
+                r#"{"type":"agent_turn_figures","turnId":"dup","figures":{"tokenUsage":{"inputTokens":10,"outputTokens":1}}}"#,
+                "\n",
             ),
         )
         .unwrap();
 
         let res = read_droid(&dir);
         assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
-        assert_eq!(res.events.len(), 2);
+        assert_eq!(res.events.len(), 3);
         assert_eq!(res.events[0].message_id, "turn:dup");
         assert_eq!(res.events[0].timestamp, "2026-12-22T10:00:00.000Z");
         assert_eq!(res.events[1].message_id, "turn:dup#2");
         assert_eq!(res.events[1].timestamp, "2026-12-23T10:00:00.000Z");
+        assert_eq!(res.events[2].message_id, "turn:dup#3");
+        assert_eq!(res.events[2].timestamp, "2026-12-24T10:00:00.000Z");
     }
 
     #[test]
@@ -1418,6 +1436,41 @@ mod tests {
         assert_eq!(res.events[0].session_id, "shared");
         assert_eq!(res.events[0].message_id, "shared");
         assert_eq!(res.events[0].tokens.input, 77);
+        assert!(res.skipped.is_empty(), "skipped: {:?}", res.skipped);
+        assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
+    }
+
+    #[test]
+    fn zero_event_duplicate_copies_do_not_leak_diagnostics_in_either_order() {
+        let dir = scratch_dir("droid-zero-dedup");
+        let write_settings = |name: &str, session: &str, input: &str, modified: u64| {
+            let path = dir.join(format!("{name}.settings.json"));
+            fs::write(
+                &path,
+                format!(
+                    r#"{{"session_id":"{session}","model":"gemini-4-neon","providerLockTimestamp":"2026-12-20T01:00:00.000Z","tokenUsage":{{"inputTokens":{input},"outputTokens":1}}}}"#
+                ),
+            )
+            .unwrap();
+            set_mtime(&path, modified);
+        };
+        write_settings("a-old-normal", "shared-normal", "\"bad\"", 1_000);
+        write_settings("z-new-normal", "shared-normal", "11", 2_000);
+        write_settings("a-new-reverse", "shared-reverse", "13", 2_000);
+        write_settings("z-old-reverse", "shared-reverse", "\"bad\"", 1_000);
+
+        let res = read_droid(&dir);
+        assert_eq!(res.events.len(), 2, "events: {:?}", res.events);
+        assert!(
+            res.events
+                .iter()
+                .any(|e| e.session_id == "shared-normal" && e.tokens.input == 11)
+        );
+        assert!(
+            res.events
+                .iter()
+                .any(|e| e.session_id == "shared-reverse" && e.tokens.input == 13)
+        );
         assert!(res.skipped.is_empty(), "skipped: {:?}", res.skipped);
         assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
     }

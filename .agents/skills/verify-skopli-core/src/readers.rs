@@ -417,7 +417,8 @@ impl TokenClass {
         let p = path.join(".").to_ascii_lowercase();
         let mut names = path.iter().rev().map(|s| s.to_ascii_lowercase());
         let mut last = names.next().unwrap_or_default();
-        if last == "tokens" {
+        let leaf_is_tokens = last == "tokens";
+        if leaf_is_tokens {
             last = names.next().unwrap_or_default();
         }
         if p.contains("total")
@@ -429,7 +430,7 @@ impl TokenClass {
         }
         if last.contains("reason")
             || last.contains("thought")
-            || (last.contains("think") && last.contains("token"))
+            || (last.contains("think") && (leaf_is_tokens || last.contains("token")))
         {
             Some(Self::Reasoning)
         } else if last.replace('_', "").contains("cachemiss") {
@@ -689,18 +690,29 @@ fn judge_residual_disappearance(
     if base.events.len() != bumped.events.len() + 1 {
         return None;
     }
-    let mut used_after = vec![false; bumped.events.len()];
+
+    let mut after_pool: Vec<&(Identity, [i128; 6])> = bumped.events.iter().collect();
+    let mut unmatched_before = Vec::new();
+    for before in &base.events {
+        if let Some(pos) = after_pool.iter().position(|after| **after == *before) {
+            after_pool.remove(pos);
+        } else {
+            unmatched_before.push(before);
+        }
+    }
+
+    let mut used_after = vec![false; after_pool.len()];
     let mut pairs = Vec::new();
     let mut removed = Vec::new();
-    for before in &base.events {
-        if let Some((idx, after)) = bumped
-            .events
+    for before in unmatched_before {
+        let pair = after_pool
             .iter()
             .enumerate()
-            .find(|(idx, (id, _))| !used_after[*idx] && *id == before.0)
-        {
+            .find(|(idx, after)| !used_after[*idx] && after.0 == before.0)
+            .map(|(idx, _)| idx);
+        if let Some(idx) = pair {
             used_after[idx] = true;
-            pairs.push((before, after));
+            pairs.push((before, after_pool[idx]));
         } else {
             removed.push(before);
         }
@@ -725,7 +737,10 @@ fn judge_residual_disappearance(
         .iter()
         .filter(|((_, before), (_, after))| before != after)
         .collect();
-    let valid = residual_was_one && res_id.2 == residual_msg && changed.len() == 1 && {
+    if changed.is_empty() {
+        return None;
+    }
+    let valid = residual_was_one && changed.len() == 1 && {
         let ((turn_id, turn_before), (_, turn_after)) = changed[0];
         turn_id.1 == res_id.1
             && turn_id.2 != residual_msg
@@ -766,14 +781,18 @@ fn judge_session_residual(
     let [((id1, b1), (_, a1)), ((id2, b2), (_, a2))] = changed.as_slice() else {
         return None;
     };
-    let residual_msg1 = format!("{}:residual", id1.1);
-    let residual_msg2 = format!("{}:residual", id2.1);
-    let (res_b, res_a, turn_b, turn_a) = if id1.2 == residual_msg1 && id2.2 != residual_msg1 {
-        (b1, a1, b2, a2)
-    } else if id2.2 == residual_msg2 && id1.2 != residual_msg2 {
-        (b2, a2, b1, a1)
-    } else {
-        return None;
+    let is_res1 = id1.2 == format!("{}:residual", id1.1);
+    let is_res2 = id2.2 == format!("{}:residual", id2.1);
+    let (res_b, res_a, turn_b, turn_a) = match (is_res1, is_res2) {
+        (true, false) => (b1, a1, b2, a2),
+        (false, true) => (b2, a2, b1, a1),
+        (true, true) => {
+            return Some(Err((
+                "cross-event attribution",
+                format!("a {class:?} cell bump offset two residual events {id1:?} and {id2:?}"),
+            )));
+        }
+        (false, false) => return None,
     };
     if id1.1 != id2.1 {
         return Some(Err((

@@ -410,6 +410,7 @@ fn ignored_by_design(
         return Some(entry);
     }
     let restated_by_model = harness == "droid"
+        && doc.value.get("type").and_then(Value::as_str) == Some("agent_turn_figures")
         && doc
             .value
             .get("figures")
@@ -420,7 +421,7 @@ fn ignored_by_design(
     if restated_by_model {
         DROID_BY_MODEL_TOTALS
             .iter()
-            .find(|(h, c, _)| *h == harness && path_value.contains(c))
+            .find(|(h, c, _)| *h == harness && path_value.starts_with(c))
     } else {
         None
     }
@@ -658,6 +659,21 @@ fn a_cumulative_cell_moves_its_event_and_the_next_in_opposite_directions() {
         ])),
         Err("cross-event attribution")
     );
+
+    let mut x1 = event(1, 10, 1);
+    x1.0.1 = "s1".to_owned();
+    let mut x2 = event(2, 10, 1);
+    x2.0.1 = "s2".to_owned();
+    let mut y1 = event(1, 11, 1);
+    y1.0.1 = "s1".to_owned();
+    let mut y2 = event(2, 9, 1);
+    y2.0.1 = "s2".to_owned();
+    let cross_base = outcome(&[x1, x2]);
+    let cross = outcome(&[y1, y2]);
+    assert_eq!(
+        judge_bump(TokenClass::Input, &cross_base, &cross).map_err(|f| f.0),
+        Err("cross-event attribution")
+    );
 }
 
 #[test]
@@ -741,12 +757,27 @@ fn a_turn_bump_may_offset_only_its_own_session_residual() {
 }
 
 #[test]
-fn token_cell_names_classify_droid_reasoning() {
-    let path = ["figures", "tokenUsage", "thinkingTokens"]
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect::<Vec<_>>();
-    assert_eq!(TokenClass::of(&path), Some(TokenClass::Reasoning));
+fn token_cell_names_classify_reasoning() {
+    let path = |parts: &[&str]| parts.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    for parts in [
+        &["figures", "tokenUsage", "thinkingTokens"][..],
+        &["usage", "output_tokens_details", "thinking_tokens"][..],
+        &["usage", "thinking", "tokens"][..],
+    ] {
+        assert_eq!(
+            TokenClass::of(&path(parts)),
+            Some(TokenClass::Reasoning),
+            "{parts:?}"
+        );
+    }
+    for parts in [
+        &["usage", "thinking_duration_ms"][..],
+        &["usage", "reasoning_duration_ms"][..],
+        &["usage", "thinkingLevel"][..],
+        &["usage", "totalThinkingTokens"][..],
+    ] {
+        assert_eq!(TokenClass::of(&path(parts)), None, "{parts:?}");
+    }
 }
 
 #[test]
@@ -817,6 +848,63 @@ fn residual_bump_oracles_cover_disappearance_and_cross_session_offsets() {
     assert_eq!(
         judge_bump(TokenClass::Input, &wide_cross_base, &wide_cross).map_err(|f| f.0),
         Err("cross-event attribution")
+    );
+
+    let two_residual_base = outcome(&[
+        ev("t0", "s1", "s1:residual", 50),
+        ev("t1", "s1", "s1:residual", 10),
+    ]);
+    let two_residual = outcome(&[
+        ev("t0", "s1", "s1:residual", 49),
+        ev("t1", "s1", "s1:residual", 11),
+    ]);
+    assert_eq!(
+        judge_bump(TokenClass::Input, &two_residual_base, &two_residual).map_err(|f| f.0),
+        Err("cross-event attribution")
+    );
+
+    let outcome_d = |events: &[(Identity, [i128; 6])], diagnostics: usize| Outcome {
+        events: events.to_vec(),
+        diagnostics,
+    };
+    let removed_base = outcome(&[
+        ev("t0", "s1", "s1:residual", 1),
+        ev("t1", "s1", "turn:a", 10),
+    ]);
+    let diagnosed_removal = outcome_d(&[ev("t1", "s1", "turn:a", 10)], 1);
+    assert_eq!(
+        judge_bump(TokenClass::Input, &removed_base, &diagnosed_removal).map_err(|f| f.0),
+        Ok(())
+    );
+    let silent_removal = outcome_d(&[ev("t1", "s1", "turn:a", 10)], 0);
+    assert_eq!(
+        judge_bump(TokenClass::Input, &removed_base, &silent_removal).map_err(|f| f.0),
+        Err("silent drop")
+    );
+
+    let evc = |ts: &str, sess: &str, msg: &str, counts: [i128; 6]| {
+        (
+            (
+                ts.to_owned(),
+                sess.to_owned(),
+                msg.to_owned(),
+                "m".to_owned(),
+            ),
+            counts,
+        )
+    };
+    let duplicate_base = outcome(&[
+        evc("t0", "s1", "s1:residual", [1, 0, 0, 0, 0, 0]),
+        evc("t1", "s1", "turn:a", [10, 100, 0, 0, 0, 0]),
+        evc("t1", "s1", "turn:a", [11, 0, 0, 0, 0, 0]),
+    ]);
+    let duplicate_reordered = outcome(&[
+        evc("t1", "s1", "turn:a", [11, 0, 0, 0, 0, 0]),
+        evc("t1", "s1", "turn:a", [11, 100, 0, 0, 0, 0]),
+    ]);
+    assert_eq!(
+        judge_bump(TokenClass::Input, &duplicate_base, &duplicate_reordered).map_err(|f| f.0),
+        Ok(())
     );
 
     let zero_base = outcome(&[ev("t1", "s1", "turn:a", 10)]);
