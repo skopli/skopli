@@ -168,12 +168,13 @@ ag_buf_free(out);
 ### Persistent cache
 
 `cache` is off by default.
-Pass `true` for the platform cache directory, or pass a directory explicitly (`{ dir: "/custom/cache" }` in TypeScript and JSON-shaped facades).
+Pass `true` for the user-private platform cache directory, or pass a directory explicitly (`{ dir: "/custom/cache" }` in TypeScript and JSON-shaped facades).
+Cache artifacts are owner-only on Unix.
 Unchanged harnesses reuse their exact serialized read envelope after source file metadata and bounded content samples match.
 When one source file changes, unchanged sibling files can reuse their per-file parser results where the reader is file-independent.
 Cache corruption, cache I/O failure, or an ordinary source-tree change falls back to a fresh read.
 Validation uses metadata and bounded content samples, so it is not a tamper-proof audit log; a timestamp-preserving rewrite outside the sampled regions can be missed, especially on non-Unix filesystems.
-Do not point the cache at a directory writable by untrusted users.
+Do not point the cache at a directory readable or writable by untrusted users.
 A validated cache hit returns the same events, diagnostics, and skipped paths as the read that populated it.
 
 ### Date bounds

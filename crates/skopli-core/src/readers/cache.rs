@@ -20,7 +20,7 @@ use super::shared::{ReaderResult, ReaderWarning};
 use crate::types::UsageEvent;
 
 // Bump when any cache artifact layout or fingerprint semantics change.
-const CACHE_FORMAT_VERSION: u32 = 4;
+const CACHE_FORMAT_VERSION: u32 = 5;
 // Bump when any cached reader's output semantics change without a package version change.
 const PARSER_GENERATION: u32 = 1;
 const CACHE_DIR_NAME: &str = "usage-v1";
@@ -200,16 +200,20 @@ fn metadata_mode(metadata: &fs::Metadata) -> u32 {
 
 fn file_samples(path: &Path, len: u64) -> Vec<FileSample> {
     const SAMPLE_LEN: u64 = 8192;
-    if len == 0 {
-        return Vec::new();
-    }
-    let mut offsets = vec![0, len / 2, len.saturating_sub(SAMPLE_LEN)];
-    offsets.sort_unstable();
-    offsets.dedup();
     let mut file = match fs::File::open(path) {
         Ok(file) => file,
         Err(_) => return Vec::new(),
     };
+    if len == 0 {
+        return vec![FileSample {
+            offset: 0,
+            len: 0,
+            sha256: sha256(&[]),
+        }];
+    }
+    let mut offsets = vec![0, len / 2, len.saturating_sub(SAMPLE_LEN)];
+    offsets.sort_unstable();
+    offsets.dedup();
     let mut samples = Vec::with_capacity(offsets.len());
     for offset in offsets {
         if file.seek(SeekFrom::Start(offset)).is_err() {
@@ -279,7 +283,7 @@ fn fingerprint_roots(roots: &[PathBuf]) -> SourceFingerprint {
             entries.push(metadata_entry(&root, 3, &metadata));
             continue;
         }
-        for entry in WalkDir::new(&root).sort_by_file_name() {
+        for entry in WalkDir::new(&root).follow_links(true).sort_by_file_name() {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(_) => continue,
@@ -818,6 +822,50 @@ mod tests {
         let third = read_envelope_with_cache(&reader, &ctx, Some(&cache), serialize);
         assert_eq!(third, first);
         assert_eq!(reader.reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn harness_cache_invalidation_follows_nested_file_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = scratch_dir("usage-cache-symlink");
+        let source = scratch.join("source");
+        let cache = scratch.join("cache");
+        let target = scratch.join("target.jsonl");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(
+            &target, "first
+",
+        )
+        .unwrap();
+        symlink(&target, source.join("session.jsonl")).unwrap();
+        let reader = CountingReader {
+            root: source,
+            reads: AtomicUsize::new(0),
+        };
+        let ctx = ReaderContext::new(&*scratch);
+
+        let _ = read_with_cache(&reader, &ctx, Some(&cache));
+        let _ = read_with_cache(&reader, &ctx, Some(&cache));
+        assert_eq!(reader.reads.load(Ordering::SeqCst), 1);
+        fs::write(
+            &target, "second
+",
+        )
+        .unwrap();
+        let _ = read_with_cache(&reader, &ctx, Some(&cache));
+        assert_eq!(reader.reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn empty_file_cache_entries_distinguish_readable_files() {
+        let scratch = scratch_dir("usage-cache-empty-readable");
+        let file = scratch.join("empty.jsonl");
+        fs::write(&file, "").unwrap();
+        let fingerprint = file_fingerprint(&file).unwrap();
+        assert_eq!(fingerprint.entries[0].samples.len(), 1);
+        assert_eq!(fingerprint.entries[0].samples[0].len, 0);
     }
 
     #[cfg(unix)]

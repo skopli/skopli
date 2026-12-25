@@ -34,10 +34,9 @@ impl Reader for DevinReader {
 
     fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
         let db_path = devin_db_path(ctx.env("DEVIN_DATA_DIR"), ctx.home());
-        vec![
-            db_path.parent().map_or(db_path.clone(), Path::to_path_buf),
-            devin_desktop_root(ctx.env("DEVIN_DESKTOP_DIR"), ctx.home()),
-        ]
+        let mut roots = super::cache::sqlite_source_paths(&[db_path]);
+        roots.push(devin_desktop_root(ctx.env("DEVIN_DESKTOP_DIR"), ctx.home()));
+        roots
     }
 }
 
