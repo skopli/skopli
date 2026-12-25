@@ -201,7 +201,9 @@ When a source file changes, unchanged sibling files can still reuse their parser
 Cache corruption, cache I/O failure, or an ordinary source-tree change falls back to a fresh read.
 When Skopli detects that a source changed while it was being read, it returns the fresh read but does not write that unstable snapshot to the cache.
 Validation is designed for ordinary source-tree changes, not adversarial timestamp-preserving rewrites outside the sampled regions.
-The cache is bounded to 256 MiB; when a write exceeds that bound, the oldest-written artifacts are evicted.
+The cache is bounded to 256 MiB; retention sweeps evict the oldest-written artifacts after writes.
+File-artifact sweeps are amortized, so enforcement can be briefly delayed under heavy churn.
+Do not place the cache inside a harness source directory.
 Do not point the cache at a directory readable or writable by untrusted users.
 
 Every event carries harness, timestamp (ISO), sessionId, messageId, turn flag, `subagent` flag, model name, token counts (input, output, cacheRead, cacheWrite, optional cacheWrite1h, and reasoning), and an optional `calls` count for sources that aggregate multiple model calls per record.

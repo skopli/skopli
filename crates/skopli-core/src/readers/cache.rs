@@ -5,8 +5,9 @@
 //! modification/change metadata, permissions, and bounded content samples.
 //! Equality is deliberately conservative: unrelated files inside a source root
 //! can invalidate a harness, while files outside the declared roots are never
-//! part of that harness's input contract. Artifact retention is bounded;
-//! oldest-written artifacts are evicted after writes cross the size limit.
+//! part of that harness's input contract. Artifact retention is bounded by
+//! periodic sweeps; oldest-written artifacts are evicted after writes cross
+//! the size limit.
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -471,8 +472,37 @@ fn write_serialized_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> boo
     write_atomic_with(path, |file| bincode::serialize_into(file, value).is_ok())
 }
 
+fn sweep_marker(cache_dir: &Path) -> PathBuf {
+    cache_dir.join(CACHE_DIR_NAME).join(".sweep")
+}
+
+fn mark_cache_swept(cache_dir: &Path) {
+    write_atomic_with(&sweep_marker(cache_dir), |_| true);
+}
+
 fn sweep_cache(cache_dir: &Path) {
     sweep_cache_with_limit(cache_dir, MAX_CACHE_BYTES, TARGET_CACHE_BYTES);
+    mark_cache_swept(cache_dir);
+}
+
+fn sweep_cache_if_due_with_limit(cache_dir: &Path, max_bytes: u64, target_bytes: u64) {
+    const SWEEP_INTERVAL_SECS: u64 = 60;
+
+    let due = fs::metadata(sweep_marker(cache_dir))
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .is_none_or(|modified| match modified.elapsed() {
+            Ok(elapsed) => elapsed.as_secs() >= SWEEP_INTERVAL_SECS,
+            Err(_) => true,
+        });
+    if due {
+        sweep_cache_with_limit(cache_dir, max_bytes, target_bytes);
+        mark_cache_swept(cache_dir);
+    }
+}
+
+fn sweep_cache_if_due(cache_dir: &Path) {
+    sweep_cache_if_due_with_limit(cache_dir, MAX_CACHE_BYTES, TARGET_CACHE_BYTES);
 }
 
 fn sweep_cache_with_limit(cache_dir: &Path, max_bytes: u64, target_bytes: u64) {
@@ -667,6 +697,7 @@ fn file_cache_file(cache_dir: &Path, identity: &str) -> PathBuf {
 }
 
 fn write_file_payload_cache(
+    cache_dir: &Path,
     path: &Path,
     payload_bytes: &[u8],
     identity: &str,
@@ -678,10 +709,13 @@ fn write_file_payload_cache(
         payload_hash: payload_hash(payload_bytes),
         payload: payload_bytes,
     };
-    write_serialized_atomic(path, &cached);
+    if write_serialized_atomic(path, &cached) {
+        sweep_cache_if_due(cache_dir);
+    }
 }
 
 fn write_file_cache(
+    cache_dir: &Path,
     path: &Path,
     payload: &CachedFilePayload,
     identity: &str,
@@ -690,7 +724,7 @@ fn write_file_cache(
     let Ok(payload_bytes) = bincode::serialize(payload) else {
         return;
     };
-    write_file_payload_cache(path, &payload_bytes, identity, fingerprint);
+    write_file_payload_cache(cache_dir, path, &payload_bytes, identity, fingerprint);
 }
 
 fn read_file_payload_cache(
@@ -750,7 +784,7 @@ pub(crate) fn read_custom_paths_with_cache<T>(
     if fingerprint_roots(paths) == fingerprint
         && let Some(payload) = encode(&result)
     {
-        write_file_payload_cache(&cache_path, &payload, &identity, &fingerprint);
+        write_file_payload_cache(cache_dir, &cache_path, &payload, &identity, &fingerprint);
     }
     result
 }
@@ -801,6 +835,7 @@ pub fn read_source_file_with_cache(
     let result = parse();
     if file_fingerprint(path).as_ref() == Some(&fingerprint) {
         write_file_cache(
+            cache_dir,
             &cache_path,
             &cached_reader_result(&result),
             &identity,
@@ -1166,6 +1201,36 @@ mod tests {
 
         assert!(!old.exists());
         assert!(new.exists());
+    }
+
+    #[test]
+    fn due_file_cache_sweep_removes_oldest_artifacts() {
+        let scratch = scratch_dir("usage-cache-file-sweep");
+        let cache = scratch.join("cache");
+        let root = cache.join(CACHE_DIR_NAME);
+        fs::create_dir_all(&root).unwrap();
+        let old = root.join("old.bin");
+        let new = root.join("new.bin");
+        fs::write(&old, vec![0_u8; 8]).unwrap();
+        fs::write(&new, vec![0_u8; 8]).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1))
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&new)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(2))
+            .unwrap();
+
+        sweep_cache_if_due_with_limit(&cache, 12, 8);
+
+        assert!(!old.exists());
+        assert!(new.exists());
+        assert!(sweep_marker(&cache).exists());
     }
 
     #[test]
