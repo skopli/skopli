@@ -470,7 +470,8 @@ fn read_jsonl_file(file: &str) -> ReaderResult {
         fallback_model: None,
         fallback_timestamp: file_mtime_iso(file),
     };
-    let mut messages = Vec::new();
+    let mut line_skipped = Vec::new();
+    let mut line_warnings = Vec::new();
     let mut collector = Collector::new(&ctx);
     for (index, raw) in content.split('\n').enumerate() {
         let line = raw.trim();
@@ -478,21 +479,20 @@ fn read_jsonl_file(file: &str) -> ReaderResult {
             continue;
         }
         match serde_json::from_str::<GeminiRecordValue>(line) {
-            Ok(value) => messages.push((index, value)),
+            Ok(value) => collector.push(index, &value),
             Err(_) => {
                 let loc = format!("{file}:{}", index + 1);
-                collector.warnings.push(ReaderWarning {
+                line_warnings.push(ReaderWarning {
                     message: format!("skipping malformed line {loc}\n"),
                 });
-                collector.skipped.push(loc);
+                line_skipped.push(loc);
             }
         }
     }
-    for (index, value) in &messages {
-        collector.push(*index, value);
-    }
     out.events = collector.events;
+    out.skipped.extend(line_skipped);
     out.skipped.extend(collector.skipped);
+    out.warnings.extend(line_warnings);
     out.warnings.extend(collector.warnings);
     out
 }
