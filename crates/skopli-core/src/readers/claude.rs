@@ -49,7 +49,7 @@ pub fn claude_roots(config_dir: Option<&str>, home: &Path) -> Vec<PathBuf> {
 /// `type: "message"` and keeps the role in a top-level `role`, and writes a
 /// tool-call step as `type: "function_call"`, an assistant row with that
 /// request's usage and no `role`.
-fn row_role<'a>(line: &'a ClaudeLine) -> Option<&'a str> {
+fn row_role(line: &ClaudeLine) -> Option<&str> {
     match line.kind.as_ref().and_then(Value::as_str) {
         Some("message") => line.role.as_ref().and_then(Value::as_str),
         Some("function_call") => Some("assistant"),
@@ -401,6 +401,7 @@ impl<'de> serde::de::Visitor<'de> for ContentVisitor {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum ClaudeLineValue {
     Object(ClaudeLine),
     NonObject,

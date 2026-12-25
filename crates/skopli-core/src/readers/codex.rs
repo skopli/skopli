@@ -191,6 +191,7 @@ impl<'de> serde::de::Visitor<'de> for TokenUsageVisitor {
     non_object_methods!(TokenUsageValue::Other);
 }
 
+#[allow(clippy::large_enum_variant)]
 enum LineValue {
     Object(CodexLine),
     NonObject,
@@ -242,6 +243,7 @@ struct CodexLine {
     payload: Option<PayloadValue>,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum PayloadValue {
     Object(CodexPayload),
     Other,

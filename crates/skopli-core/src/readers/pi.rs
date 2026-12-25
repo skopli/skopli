@@ -248,6 +248,7 @@ fn value_str(value: &Option<Value>) -> Option<&str> {
     value.as_ref().and_then(Value::as_str)
 }
 
+#[allow(clippy::large_enum_variant)]
 enum PiLineValue {
     Object(PiLine),
     NonObject,
@@ -303,6 +304,7 @@ struct PiLine {
     message: Option<PiMessageValue>,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum PiMessageValue {
     Object(PiMessage),
     Other,
