@@ -28,6 +28,28 @@ public record ReadUsageOptions(
     public record UsageCache(Optional<String> dir) {
     }
 
+    /** Constructor shape from before the optional cache component was added. */
+    public ReadUsageOptions(
+            Optional<String> home,
+            Map<String, String> env,
+            Optional<String> cwd,
+            Optional<List<Harness>> harnesses,
+            Optional<String> since,
+            Optional<String> until,
+            Optional<String> tz,
+            boolean excludeSubagents) {
+        this(
+                home,
+                env,
+                cwd,
+                harnesses,
+                since,
+                until,
+                tz,
+                excludeSubagents,
+                Optional.empty());
+    }
+
     public static Builder builder() {
         return new Builder();
     }
