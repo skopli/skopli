@@ -346,6 +346,40 @@ fn cache_file(cache_dir: &Path, identity: &str) -> PathBuf {
         .join(format!("{}.bin", hex(&sha256(identity.as_bytes()))))
 }
 
+/// Make a path absolute and normalize dot components, resolving the deepest
+/// existing ancestor so symlinked parents participate in containment checks.
+/// Nonexistent suffixes remain lexical because cache directories often do not
+/// exist before their first write.
+fn normalized_path(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Ok(canonical) = fs::canonicalize(&absolute) {
+        return canonical;
+    }
+    let mut missing = Vec::new();
+    let mut base = absolute;
+    while !base.exists() {
+        let Some(name) = base.file_name().map(std::ffi::OsStr::to_os_string) else {
+            break;
+        };
+        missing.push(name);
+        if !base.pop() {
+            break;
+        }
+    }
+    let mut out = fs::canonicalize(&base).unwrap_or(base);
+    for part in missing.iter().rev() {
+        out.push(part);
+    }
+    out
+}
+
+fn cache_inside_roots(cache_dir: &Path, roots: &[PathBuf]) -> bool {
+    let cache_dir = normalized_path(cache_dir);
+    roots
+        .iter()
+        .any(|root| cache_dir.starts_with(normalized_path(root)))
+}
+
 fn envelope_file(path: &Path) -> PathBuf {
     path.with_extension("envelope")
 }
@@ -604,7 +638,7 @@ pub fn read_with_cache(
         return reader.read(ctx);
     };
     let roots = reader.cache_roots(ctx);
-    if roots.is_empty() || roots.iter().any(|root| cache_dir.starts_with(root)) {
+    if roots.is_empty() || cache_inside_roots(cache_dir, &roots) {
         return reader.read(ctx);
     }
     let identity = identity_for(reader.harness_id(), &roots);
@@ -656,7 +690,7 @@ pub fn read_envelope_with_cache(
         return serialize(&reader.read(ctx));
     };
     let roots = reader.cache_roots(ctx);
-    if roots.is_empty() || roots.iter().any(|root| cache_dir.starts_with(root)) {
+    if roots.is_empty() || cache_inside_roots(cache_dir, &roots) {
         return serialize(&reader.read(ctx));
     }
     let identity = identity_for(reader.harness_id(), &roots);
@@ -880,6 +914,22 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn cache_inside_a_source_root_is_detected_through_dotdot_aliases() {
+        let scratch = scratch_dir("usage-cache-nested-alias");
+        let source = scratch.join("source");
+        fs::create_dir_all(&source).unwrap();
+        let cache = source.join("..").join("source").join("cache");
+        let reader = CountingReader {
+            root: source,
+            reads: AtomicUsize::new(0),
+        };
+        let ctx = ReaderContext::new(&*scratch);
+        let _ = read_with_cache(&reader, &ctx, Some(&cache));
+        let _ = read_with_cache(&reader, &ctx, Some(&cache));
+        assert_eq!(reader.reads.load(Ordering::SeqCst), 2);
     }
 
     #[test]
