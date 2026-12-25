@@ -197,7 +197,9 @@ An unknown zone name falls back to UTC.
 When enabled, Skopli persists per-harness read envelopes and per-file parser results in a user-private cache directory.
 Unchanged harnesses reuse the exact serialized envelope after validating source file metadata and bounded content samples.
 When a source file changes, unchanged sibling files can still reuse their parser results, so active log growth does not force every transcript to be parsed again.
-Cache corruption, cache I/O failure, or an ordinary source-tree change falls back to a fresh read; caching never changes the returned events, diagnostics, or skipped paths.
+Cache corruption, cache I/O failure, or an ordinary source-tree change falls back to a fresh read.
+Validation is designed for ordinary source-tree changes, not adversarial timestamp-preserving rewrites outside the sampled regions.
+Do not point the cache at a directory writable by untrusted users.
 
 Every event carries harness, timestamp (ISO), sessionId, messageId, turn flag, `subagent` flag, model name, token counts (input, output, cacheRead, cacheWrite, optional cacheWrite1h, and reasoning), and an optional `calls` count for sources that aggregate multiple model calls per record.
 `cacheWrite1h` is the 1h-TTL portion of the `cacheWrite` total when the source reports the split.

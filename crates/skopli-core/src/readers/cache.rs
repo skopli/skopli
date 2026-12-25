@@ -8,7 +8,7 @@
 //! part of that harness's input contract.
 
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -19,7 +19,9 @@ use super::reader::{Reader, ReaderContext};
 use super::shared::{ReaderResult, ReaderWarning};
 use crate::types::UsageEvent;
 
-const CACHE_FORMAT_VERSION: u32 = 3;
+// Bump when any cache artifact layout or fingerprint semantics change.
+const CACHE_FORMAT_VERSION: u32 = 4;
+// Bump when any cached reader's output semantics change without a package version change.
 const PARSER_GENERATION: u32 = 1;
 const CACHE_DIR_NAME: &str = "usage-v1";
 
@@ -44,12 +46,6 @@ struct FingerprintEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SourceFingerprint {
     entries: Vec<FingerprintEntry>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct CacheMeta {
-    identity: String,
-    fingerprint: SourceFingerprint,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -135,12 +131,18 @@ fn uncached_events(events: Vec<CachedUsageEvent>) -> Vec<UsageEvent> {
 }
 
 #[derive(Serialize, Deserialize)]
-struct CachedHarness {
-    identity: String,
-    fingerprint: SourceFingerprint,
+struct CachedHarnessPayload {
     events: Vec<CachedUsageEvent>,
     skipped: Vec<String>,
     warnings: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedHarness {
+    identity: String,
+    fingerprint: SourceFingerprint,
+    payload: Vec<u8>,
+    payload_hash: [u8; 16],
 }
 
 /// Expand SQLite database paths with the journal/WAL sidecars that can change
@@ -150,7 +152,9 @@ pub fn sqlite_source_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
     for path in paths {
         out.push(path.clone());
         for suffix in ["-wal", "-shm", "-journal"] {
-            out.push(PathBuf::from(format!("{}{suffix}", path.to_string_lossy())));
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            out.push(PathBuf::from(sidecar));
         }
     }
     out
@@ -228,7 +232,7 @@ fn file_samples(path: &Path, len: u64) -> Vec<FileSample> {
 
 fn metadata_entry(path: &Path, kind: u8, metadata: &fs::Metadata) -> FingerprintEntry {
     FingerprintEntry {
-        path: path.to_string_lossy().into_owned(),
+        path: path_key(path),
         kind,
         len: if metadata.is_file() {
             metadata.len()
@@ -246,7 +250,7 @@ fn metadata_entry(path: &Path, kind: u8, metadata: &fs::Metadata) -> Fingerprint
     }
 }
 
-fn fingerprint_roots(roots: &[PathBuf]) -> Option<SourceFingerprint> {
+fn fingerprint_roots(roots: &[PathBuf]) -> SourceFingerprint {
     let mut entries = Vec::new();
     let mut roots = roots.to_vec();
     roots.sort();
@@ -256,7 +260,7 @@ fn fingerprint_roots(roots: &[PathBuf]) -> Option<SourceFingerprint> {
             Ok(metadata) => metadata,
             Err(_) => {
                 entries.push(FingerprintEntry {
-                    path: root.to_string_lossy().into_owned(),
+                    path: path_key(&root),
                     kind: 0,
                     len: 0,
                     modified_ns: 0,
@@ -281,7 +285,7 @@ fn fingerprint_roots(roots: &[PathBuf]) -> Option<SourceFingerprint> {
                 Err(_) => continue,
             };
             let path = entry.path();
-            let metadata = match fs::metadata(path) {
+            let metadata = match entry.metadata() {
                 Ok(metadata) => metadata,
                 Err(_) => continue,
             };
@@ -295,23 +299,34 @@ fn fingerprint_roots(roots: &[PathBuf]) -> Option<SourceFingerprint> {
             entries.push(metadata_entry(path, kind, &metadata));
         }
     }
-    Some(SourceFingerprint { entries })
+    SourceFingerprint { entries }
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf29ce484222325u64;
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0xf) as usize] as char);
     }
-    hash
+    out
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).into()
+}
+
+fn payload_hash(bytes: &[u8]) -> [u8; 16] {
+    twox_hash::XxHash3_128::oneshot(bytes).to_le_bytes()
+}
+
+fn path_key(path: &Path) -> String {
+    hex(path.as_os_str().as_encoded_bytes())
 }
 
 fn identity_for(harness: &str, roots: &[PathBuf]) -> String {
-    let mut roots = roots
-        .iter()
-        .map(|root| root.to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
+    let mut roots = roots.iter().map(|root| path_key(root)).collect::<Vec<_>>();
     roots.sort();
     roots.dedup();
     format!(
@@ -322,22 +337,13 @@ fn identity_for(harness: &str, roots: &[PathBuf]) -> String {
 }
 
 fn cache_file(cache_dir: &Path, identity: &str) -> PathBuf {
-    let hash = fnv1a64(identity.as_bytes());
     cache_dir
         .join(CACHE_DIR_NAME)
-        .join(format!("{hash:016x}.bin"))
-}
-
-fn meta_file(path: &Path) -> PathBuf {
-    path.with_extension("meta")
+        .join(format!("{}.bin", hex(&sha256(identity.as_bytes()))))
 }
 
 fn envelope_file(path: &Path) -> PathBuf {
-    path.with_extension("json")
-}
-
-fn envelope_meta_file(path: &Path) -> PathBuf {
-    path.with_extension("emeta")
+    path.with_extension("envelope")
 }
 
 fn write_bytes_atomic(path: &Path, bytes: &[u8]) {
@@ -359,31 +365,45 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) {
         std::process::id(),
         TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    if fs::write(&tmp, bytes).is_err() {
-        return;
-    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    let _ = fs::rename(tmp, path);
+    let Ok(mut file) = options.open(&tmp) else {
+        return;
+    };
+    if file.write_all(bytes).is_err() {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return;
+    }
+    drop(file);
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
 }
 
-fn write_meta(meta_path: PathBuf, identity: &str, fingerprint: &SourceFingerprint) {
-    if let Ok(bytes) = bincode::serialize(&CacheMeta {
+fn write_cache(
+    path: &Path,
+    payload: &CachedHarnessPayload,
+    identity: &str,
+    fingerprint: &SourceFingerprint,
+) {
+    let Ok(payload_bytes) = bincode::serialize(payload) else {
+        return;
+    };
+    let cached = CachedHarness {
         identity: identity.to_owned(),
         fingerprint: fingerprint.clone(),
-    }) {
-        write_bytes_atomic(&meta_path, &bytes);
-    }
-}
-
-fn write_cache(path: &Path, cached: &CachedHarness) {
-    if let Ok(bytes) = bincode::serialize(cached) {
+        payload_hash: payload_hash(&payload_bytes),
+        payload: payload_bytes,
+    };
+    if let Ok(bytes) = bincode::serialize(&cached) {
         write_bytes_atomic(path, &bytes);
     }
-    write_meta(meta_file(path), &cached.identity, &cached.fingerprint);
 }
 
 fn write_envelope_cache(
@@ -392,40 +412,70 @@ fn write_envelope_cache(
     fingerprint: &SourceFingerprint,
     envelope_json: &str,
 ) {
-    write_bytes_atomic(&envelope_file(path), envelope_json.as_bytes());
-    write_meta(envelope_meta_file(path), identity, fingerprint);
-}
-
-fn meta_valid(meta_path: &Path, identity: &str, fingerprint: &SourceFingerprint) -> bool {
-    let Ok(bytes) = fs::read(meta_path) else {
-        return false;
+    let cached = CachedEnvelope {
+        identity: identity.to_owned(),
+        fingerprint: fingerprint.clone(),
+        envelope_hash: payload_hash(envelope_json.as_bytes()),
+        envelope_json: envelope_json.to_owned(),
     };
-    let Ok(meta) = bincode::deserialize::<CacheMeta>(&bytes) else {
-        return false;
-    };
-    meta.identity == identity && meta.fingerprint == *fingerprint
+    if let Ok(bytes) = bincode::serialize(&cached) {
+        write_bytes_atomic(&envelope_file(path), &bytes);
+    }
 }
 
-fn cache_valid(path: &Path, identity: &str, fingerprint: &SourceFingerprint) -> bool {
-    meta_valid(&meta_file(path), identity, fingerprint)
-}
-
-fn envelope_cache_valid(path: &Path, identity: &str, fingerprint: &SourceFingerprint) -> bool {
-    meta_valid(&envelope_meta_file(path), identity, fingerprint)
-}
-
-fn read_cache(path: &Path) -> Option<CachedHarness> {
+fn read_cache(
+    path: &Path,
+    identity: &str,
+    fingerprint: &SourceFingerprint,
+) -> Option<CachedHarnessPayload> {
     let bytes = fs::read(path).ok()?;
-    bincode::deserialize(&bytes).ok()
+    let cached = bincode::deserialize::<CachedHarness>(&bytes).ok()?;
+    if cached.identity != identity
+        || cached.fingerprint != *fingerprint
+        || payload_hash(&cached.payload) != cached.payload_hash
+    {
+        return None;
+    }
+    bincode::deserialize(&cached.payload).ok()
+}
+
+fn read_envelope_cache(
+    path: &Path,
+    identity: &str,
+    fingerprint: &SourceFingerprint,
+) -> Option<String> {
+    let bytes = fs::read(envelope_file(path)).ok()?;
+    let cached = bincode::deserialize::<CachedEnvelope>(&bytes).ok()?;
+    if cached.identity != identity
+        || cached.fingerprint != *fingerprint
+        || payload_hash(cached.envelope_json.as_bytes()) != cached.envelope_hash
+    {
+        return None;
+    }
+    Some(cached.envelope_json)
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedEnvelope {
+    identity: String,
+    fingerprint: SourceFingerprint,
+    envelope_json: String,
+    envelope_hash: [u8; 16],
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedFilePayload {
+    events: Vec<CachedUsageEvent>,
+    skipped: Vec<String>,
+    warnings: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct CachedFile {
     identity: String,
     fingerprint: SourceFingerprint,
-    events: Vec<CachedUsageEvent>,
-    skipped: Vec<String>,
-    warnings: Vec<String>,
+    payload: Vec<u8>,
+    payload_hash: [u8; 16],
 }
 
 fn file_fingerprint(path: &Path) -> Option<SourceFingerprint> {
@@ -443,22 +493,46 @@ fn file_fingerprint(path: &Path) -> Option<SourceFingerprint> {
 }
 
 fn file_cache_file(cache_dir: &Path, identity: &str) -> PathBuf {
-    let hash = fnv1a64(identity.as_bytes());
     cache_dir
         .join(CACHE_DIR_NAME)
         .join("files")
-        .join(format!("{hash:016x}.bin"))
+        .join(format!("{}.bin", hex(&sha256(identity.as_bytes()))))
 }
 
-fn write_file_cache(path: &Path, cached: &CachedFile) {
-    if let Ok(bytes) = bincode::serialize(cached) {
+fn write_file_cache(
+    path: &Path,
+    payload: &CachedFilePayload,
+    identity: &str,
+    fingerprint: &SourceFingerprint,
+) {
+    let Ok(payload_bytes) = bincode::serialize(payload) else {
+        return;
+    };
+    let cached = CachedFile {
+        identity: identity.to_owned(),
+        fingerprint: fingerprint.clone(),
+        payload_hash: payload_hash(&payload_bytes),
+        payload: payload_bytes,
+    };
+    if let Ok(bytes) = bincode::serialize(&cached) {
         write_bytes_atomic(path, &bytes);
     }
 }
 
-fn read_file_cache(path: &Path) -> Option<CachedFile> {
+fn read_file_cache(
+    path: &Path,
+    identity: &str,
+    fingerprint: &SourceFingerprint,
+) -> Option<CachedFilePayload> {
     let bytes = fs::read(path).ok()?;
-    bincode::deserialize(&bytes).ok()
+    let cached = bincode::deserialize::<CachedFile>(&bytes).ok()?;
+    if cached.identity != identity
+        || cached.fingerprint != *fingerprint
+        || payload_hash(&cached.payload) != cached.payload_hash
+    {
+        return None;
+    }
+    bincode::deserialize(&cached.payload).ok()
 }
 
 /// Parse one source file through the persistent file-level cache. The cache key
@@ -484,10 +558,7 @@ pub fn read_source_file_with_cache(
         return parse();
     };
     let cache_path = file_cache_file(cache_dir, &identity);
-    if let Some(cached) = read_file_cache(&cache_path)
-        && cached.identity == identity
-        && cached.fingerprint == fingerprint
-    {
+    if let Some(cached) = read_file_cache(&cache_path, &identity, &fingerprint) {
         return ReaderResult {
             events: uncached_events(cached.events),
             skipped: cached.skipped,
@@ -501,9 +572,7 @@ pub fn read_source_file_with_cache(
     let result = parse();
     write_file_cache(
         &cache_path,
-        &CachedFile {
-            identity,
-            fingerprint,
+        &CachedFilePayload {
             events: cached_events(&result.events),
             skipped: result.skipped.clone(),
             warnings: result
@@ -512,6 +581,8 @@ pub fn read_source_file_with_cache(
                 .map(|warning| warning.message.clone())
                 .collect(),
         },
+        &identity,
+        &fingerprint,
     );
     result
 }
@@ -535,12 +606,7 @@ pub fn read_with_cache(
     let identity = identity_for(reader.harness_id(), &roots);
     let fingerprint = fingerprint_roots(&roots);
     let path = cache_file(cache_dir, &identity);
-    if let Some(fingerprint) = &fingerprint
-        && cache_valid(&path, &identity, fingerprint)
-        && let Some(cached) = read_cache(&path)
-        && cached.identity == identity
-        && cached.fingerprint == *fingerprint
-    {
+    if let Some(cached) = read_cache(&path, &identity, &fingerprint) {
         return ReaderResult {
             events: uncached_events(cached.events),
             skipped: cached.skipped,
@@ -553,22 +619,20 @@ pub fn read_with_cache(
     }
 
     let result = reader.read(ctx);
-    if let Some(fingerprint) = fingerprint {
-        write_cache(
-            &path,
-            &CachedHarness {
-                identity,
-                fingerprint,
-                events: cached_events(&result.events),
-                skipped: result.skipped.clone(),
-                warnings: result
-                    .warnings
-                    .iter()
-                    .map(|warning| warning.message.clone())
-                    .collect(),
-            },
-        );
-    }
+    write_cache(
+        &path,
+        &CachedHarnessPayload {
+            events: cached_events(&result.events),
+            skipped: result.skipped.clone(),
+            warnings: result
+                .warnings
+                .iter()
+                .map(|warning| warning.message.clone())
+                .collect(),
+        },
+        &identity,
+        &fingerprint,
+    );
     result
 }
 
@@ -594,18 +658,13 @@ pub fn read_envelope_with_cache(
     let identity = identity_for(reader.harness_id(), &roots);
     let fingerprint = fingerprint_roots(&roots);
     let path = cache_file(cache_dir, &identity);
-    if let Some(fingerprint) = &fingerprint
-        && envelope_cache_valid(&path, &identity, fingerprint)
-        && let Ok(envelope) = fs::read_to_string(envelope_file(&path))
-    {
+    if let Some(envelope) = read_envelope_cache(&path, &identity, &fingerprint) {
         return envelope;
     }
 
     let result = reader.read(ctx);
     let envelope = serialize(&result);
-    if let Some(fingerprint) = fingerprint {
-        write_envelope_cache(&path, &identity, &fingerprint, &envelope);
-    }
+    write_envelope_cache(&path, &identity, &fingerprint, &envelope);
     envelope
 }
 
@@ -726,6 +785,53 @@ mod tests {
             parse(&calls)
         });
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn corrupt_envelope_cache_falls_back_then_recovers() {
+        let scratch = scratch_dir("usage-cache-corrupt-envelope");
+        let source = scratch.join("source");
+        let cache = scratch.join("cache");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("session.jsonl"), "first\n").unwrap();
+        let reader = CountingReader {
+            root: source,
+            reads: AtomicUsize::new(0),
+        };
+        let ctx = ReaderContext::new(&*scratch);
+        let serialize = |_result: &ReaderResult| "{\"ok\":true}".to_owned();
+
+        let first = read_envelope_with_cache(&reader, &ctx, Some(&cache), serialize);
+        assert_eq!(first, "{\"ok\":true}");
+        assert_eq!(reader.reads.load(Ordering::SeqCst), 1);
+        let cache_files = fs::read_dir(cache.join(CACHE_DIR_NAME)).unwrap();
+        let envelope = cache_files
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "envelope"))
+            .unwrap();
+        fs::write(envelope, "corrupt").unwrap();
+
+        let second = read_envelope_with_cache(&reader, &ctx, Some(&cache), serialize);
+        assert_eq!(second, first);
+        assert_eq!(reader.reads.load(Ordering::SeqCst), 2);
+        let third = read_envelope_with_cache(&reader, &ctx, Some(&cache), serialize);
+        assert_eq!(third, first);
+        assert_eq!(reader.reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_files_are_owner_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = scratch_dir("usage-cache-private");
+        let path = scratch.join("artifact.bin");
+        write_bytes_atomic(&path, b"payload");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]
