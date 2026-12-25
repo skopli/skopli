@@ -48,6 +48,10 @@ impl Reader for DeepseekReader {
         let home = deepseek_home(ctx.env("DSH_HOME"), ctx.home());
         read_deepseek(&home)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        vec![deepseek_home(ctx.env("DSH_HOME"), ctx.home())]
+    }
 }
 
 const HARNESS: &str = "deepseek";

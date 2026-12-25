@@ -28,6 +28,10 @@ impl Reader for CommandcodeReader {
     fn read(&self, ctx: &ReaderContext) -> ReaderResult {
         read_commandcode(&commandcode_projects(ctx.home()))
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        vec![commandcode_projects(ctx.home())]
+    }
 }
 
 /// The projects store, `<home>/.commandcode/projects`. Command Code derives the

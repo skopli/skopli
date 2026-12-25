@@ -32,8 +32,14 @@ type Options struct {
 	Env map[string]string `json:"env,omitempty"`
 }
 
+// UsageCache configures the opt-in persistent usage cache. An empty value
+// enables the platform default directory; Dir chooses one explicitly.
+type UsageCache struct {
+	Dir string `json:"dir,omitempty"`
+}
+
 // ReadUsageOptions drives ReadUsage: which harnesses, the since/until window,
-// the timezone for date bounds, and subagent handling.
+// the timezone for date bounds, subagent handling, and optional persistent caching.
 type ReadUsageOptions struct {
 	Options
 	// Harnesses restricts the read to these harness ids; empty means detect.
@@ -47,6 +53,8 @@ type ReadUsageOptions struct {
 	TZ string `json:"tz,omitempty"`
 	// Subagents set to "exclude" drops subagent events.
 	Subagents string `json:"subagents,omitempty"`
+	// Cache enables the persistent usage cache when non-nil.
+	Cache *UsageCache `json:"cache,omitempty"`
 }
 
 // RollupOptions selects the rollup dimension, the IANA timezone for day keys

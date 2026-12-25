@@ -28,6 +28,10 @@ impl Reader for OpencodereviewReader {
     fn read(&self, ctx: &ReaderContext) -> ReaderResult {
         read_opencodereview(ctx.home())
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        vec![opencodereview_sessions_root(ctx.home())]
+    }
 }
 
 const HARNESS: &str = "opencodereview";

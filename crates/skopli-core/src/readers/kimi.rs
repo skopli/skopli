@@ -23,6 +23,10 @@ impl Reader for KimiReader {
         let roots = kimi_roots(ctx.env("KIMI_DATA_DIR"), ctx.home());
         read_kimi(&roots)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        kimi_roots(ctx.env("KIMI_DATA_DIR"), ctx.home())
+    }
 }
 
 /// Resolve kimi roots. `KIMI_DATA_DIR` (comma-split, trimmed, non-empty) wins;

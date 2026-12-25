@@ -23,6 +23,13 @@ impl Reader for AugmentReader {
         let root = augment_sessions_root(ctx.env("AUGMENT_SESSIONS_DIR"), ctx.home());
         read_augment(&root)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        vec![augment_sessions_root(
+            ctx.env("AUGMENT_SESSIONS_DIR"),
+            ctx.home(),
+        )]
+    }
 }
 
 /// Resolve the augment sessions root.

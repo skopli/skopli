@@ -1,5 +1,6 @@
 pub mod amp;
 pub mod augment;
+pub mod cache;
 pub mod cherrystudio;
 pub mod claude;
 pub mod cline;

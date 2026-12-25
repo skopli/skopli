@@ -19,6 +19,10 @@ impl Reader for KilocodeReader {
         let roots = kilocode_task_roots(ctx.env("APPDATA"), ctx.home());
         read_kilocode(&roots)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        kilocode_task_roots(ctx.env("APPDATA"), ctx.home())
+    }
 }
 
 /// Resolve the kilocode VS Code task roots.

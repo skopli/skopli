@@ -23,6 +23,7 @@ skopli-core = { path = "crates/skopli-core", version = "0.1.0" }
 skopli-wire = { path = "crates/skopli-wire", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+memchr = "2"
 jiff = { version = "0.2", features = ["tzdb-bundle-always"] }
 walkdir = "2"
 rusqlite = { version = "0.40", features = ["bundled"] }

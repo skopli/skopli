@@ -10,6 +10,55 @@ pub use crate::time::date_parse_ms;
 use crate::time::to_iso_string;
 use crate::types::UsageEvent;
 
+/// Visitor methods for a deserialization enum whose non-object representation
+/// consumes the value without materializing it. Expanded inside `Visitor<'de>`
+/// implementations, where the `'de` lifetime is in scope.
+macro_rules! non_object_methods {
+    ($other:expr) => {
+        fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+            Ok($other)
+        }
+
+        fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+            Ok($other)
+        }
+
+        fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+            Ok($other)
+        }
+
+        fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+            Ok($other)
+        }
+
+        fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+            Ok($other)
+        }
+
+        fn visit_string<E>(self, _value: String) -> Result<Self::Value, E> {
+            Ok($other)
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok($other)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok($other)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element::<ValidatedIgnoredAny>()?.is_some() {}
+            Ok($other)
+        }
+    };
+}
+
+pub(crate) use non_object_methods;
+
 /// A warning surfaced while reading; the caller decides how to present it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReaderWarning {
@@ -74,6 +123,112 @@ pub fn read_chunked<T: Sync>(
     out
 }
 
+/// Read file paths with per-file persistent caching and the same deterministic
+/// chunk merge order as [`read_chunked`]. The `namespace` must identify the
+/// parser whose output is cached; parsers may share files only when their wire
+/// output is identical.
+pub fn read_files_chunked_cached(
+    items: &[String],
+    namespace: &str,
+    cache_dir: Option<&std::path::Path>,
+    read: impl Fn(&str, &mut Vec<String>, &mut Vec<ReaderWarning>) -> Vec<UsageEvent> + Sync,
+) -> ReaderResult {
+    let parts = map_chunks(items, |chunk| {
+        let mut part = ReaderResult::default();
+        for file in chunk {
+            let file_result =
+                super::cache::read_source_file_with_cache(file, namespace, cache_dir, || {
+                    let mut result = ReaderResult::default();
+                    result.events = read(file, &mut result.skipped, &mut result.warnings);
+                    result
+                });
+            part.events.extend(file_result.events);
+            part.skipped.extend(file_result.skipped);
+            part.warnings.extend(file_result.warnings);
+        }
+        part
+    });
+    let mut out = ReaderResult::default();
+    for part in parts {
+        out.events.extend(part.events);
+        out.skipped.extend(part.skipped);
+        out.warnings.extend(part.warnings);
+    }
+    out
+}
+
+/// Streaming newline splitter that returns borrowed line bytes without copying
+/// each record into a fresh string. The buffer is compacted only when more
+/// input is needed, so ordinary lines are read once and scanned in place.
+pub struct ByteLines<R: io::Read> {
+    reader: R,
+    buffer: Vec<u8>,
+    start: usize,
+    scanned: usize,
+    end: usize,
+    eof: bool,
+}
+
+impl<R: io::Read> ByteLines<R> {
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buffer: vec![0; 64 * 1024],
+            start: 0,
+            scanned: 0,
+            end: 0,
+            eof: false,
+        }
+    }
+
+    /// Return the next line, including its newline except at unterminated EOF.
+    pub fn next_line(&mut self) -> io::Result<Option<&[u8]>> {
+        let line_end = loop {
+            if let Some(newline) = memchr::memchr(b'\n', &self.buffer[self.scanned..self.end]) {
+                break self.scanned + newline + 1;
+            }
+            self.scanned = self.end;
+            if self.eof {
+                if self.start == self.end {
+                    return Ok(None);
+                }
+                break self.end;
+            }
+            self.fill()?;
+        };
+        let line = &self.buffer[self.start..line_end];
+        self.start = line_end;
+        self.scanned = line_end;
+        Ok(Some(line))
+    }
+
+    fn fill(&mut self) -> io::Result<()> {
+        if self.start > 0 {
+            self.buffer.copy_within(self.start..self.end, 0);
+            self.end -= self.start;
+            self.scanned -= self.start;
+            self.start = 0;
+        }
+        if self.end == self.buffer.len() {
+            self.buffer.resize(self.buffer.len() * 2, 0);
+        }
+        loop {
+            match self.reader.read(&mut self.buffer[self.end..]) {
+                Ok(0) => {
+                    self.eof = true;
+                    return Ok(());
+                }
+                Ok(read) => {
+                    self.end += read;
+                    return Ok(());
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
 /// [`map_chunks`] with the thread count and spawner injected. A chunk whose
 /// thread fails to spawn is mapped on the calling thread instead.
 fn map_chunks_with<'env, T: Sync, R: Send>(
@@ -85,11 +240,21 @@ fn map_chunks_with<'env, T: Sync, R: Send>(
         &'env [T],
     ) -> io::Result<ScopedJoinHandle<'scope, R>>,
 ) -> Vec<R> {
+    if items.is_empty() {
+        return Vec::new();
+    }
     std::thread::scope(|scope| {
-        let handles: Vec<_> = items
-            .chunks(items.len().div_ceil(threads).max(1))
-            .map(|chunk| (chunk, spawn(scope, chunk)))
-            .collect();
+        let count = threads.min(items.len()).max(1);
+        let base = items.len() / count;
+        let extra = items.len() % count;
+        let mut start = 0usize;
+        let mut handles = Vec::with_capacity(count);
+        for index in 0..count {
+            let len = base + usize::from(index < extra);
+            let chunk = &items[start..start + len];
+            start += len;
+            handles.push((chunk, spawn(scope, chunk)));
+        }
         handles
             .into_iter()
             .map(|(chunk, handle)| match handle {
@@ -562,6 +727,29 @@ mod tests {
             }
         });
         assert_eq!(mixed.concat(), expected);
+    }
+
+    #[test]
+    fn uneven_chunks_use_every_available_thread_in_order() {
+        let items: Vec<u32> = (0..9).collect();
+        let lengths = std::cell::RefCell::new(Vec::new());
+        let out = map_chunks_with(
+            &items,
+            8,
+            &|chunk: &[u32]| {
+                lengths.borrow_mut().push(chunk.len());
+                chunk.to_vec()
+            },
+            |_, _| Err(io::Error::other("no threads")),
+        );
+        assert_eq!(out.concat(), items);
+        assert_eq!(lengths.into_inner(), vec![2, 1, 1, 1, 1, 1, 1, 1]);
+        assert!(
+            map_chunks_with(&Vec::<u32>::new(), 8, &|_| 1, |_, _| {
+                Err(io::Error::other("no threads"))
+            })
+            .is_empty()
+        );
     }
 
     #[test]

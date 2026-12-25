@@ -22,6 +22,13 @@ impl Reader for JunieReader {
         let root = junie_sessions_root(ctx.env("JUNIE_SESSIONS_DIR"), ctx.home());
         read_junie(&root)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        vec![junie_sessions_root(
+            ctx.env("JUNIE_SESSIONS_DIR"),
+            ctx.home(),
+        )]
+    }
 }
 
 /// Resolve the junie sessions root. `JUNIE_SESSIONS_DIR` wins; else

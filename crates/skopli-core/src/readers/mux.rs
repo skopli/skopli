@@ -22,6 +22,10 @@ impl Reader for MuxReader {
         let root = mux_sessions_root(ctx.env("MUX_SESSIONS_DIR"), ctx.home());
         read_mux(&root)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        vec![mux_sessions_root(ctx.env("MUX_SESSIONS_DIR"), ctx.home())]
+    }
 }
 
 /// Resolve the mux sessions root.

@@ -58,6 +58,14 @@ impl Reader for KiroReader {
         );
         read_kiro(&paths)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        super::cache::sqlite_source_paths(&kiro_db_paths(
+            ctx.env("LOCALAPPDATA"),
+            ctx.env("XDG_DATA_HOME"),
+            ctx.home(),
+        ))
+    }
 }
 
 const HARNESS: &str = "kiro";

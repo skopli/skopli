@@ -16,6 +16,68 @@ use skopli_core::types::{TokenCounts, UsageEvent};
 /// explicit `cwd` in the options wins (test injection), otherwise it defaults to
 /// the process working directory; when neither is available the context carries
 /// no working directory and project-local readers yield nothing.
+fn default_usage_cache_dir(home: &str, opts: &Value) -> std::path::PathBuf {
+    let home = std::path::PathBuf::from(home);
+    let env = |name: &str| {
+        opts.get("env")
+            .and_then(Value::as_object)
+            .and_then(|env| env.get(name))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+    };
+    if cfg!(windows) {
+        if let Some(local) = env("LOCALAPPDATA") {
+            return std::path::PathBuf::from(local)
+                .join("skopli")
+                .join("cache")
+                .join("usage");
+        }
+        home.join("AppData")
+            .join("Local")
+            .join("skopli")
+            .join("cache")
+            .join("usage")
+    } else if let Some(xdg) = env("XDG_CACHE_HOME") {
+        std::path::PathBuf::from(xdg).join("skopli").join("usage")
+    } else if cfg!(target_os = "macos") {
+        home.join("Library")
+            .join("Caches")
+            .join("skopli")
+            .join("usage")
+    } else {
+        home.join(".cache").join("skopli").join("usage")
+    }
+}
+
+/// Parse the opt-in persistent usage cache shape. `cache: true` uses the
+/// platform cache under the resolved home; `cache: {"dir": path}` chooses an
+/// explicit directory, and `cache: false` disables it. A bare string is treated
+/// as a directory for direct-core callers.
+pub fn usage_cache_dir(opts: &Value) -> Option<std::path::PathBuf> {
+    let home = opts
+        .get("home")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(home_dir);
+    let value = opts.get("cache")?;
+    match value {
+        Value::Bool(true) => Some(default_usage_cache_dir(&home, opts)),
+        Value::Bool(false) | Value::Null => None,
+        Value::String(dir) if !dir.is_empty() => Some(std::path::PathBuf::from(dir)),
+        Value::Object(map) => {
+            if map.get("enabled").and_then(Value::as_bool) == Some(false) {
+                return None;
+            }
+            map.get("dir")
+                .and_then(Value::as_str)
+                .filter(|dir| !dir.is_empty())
+                .map(std::path::PathBuf::from)
+                .or_else(|| Some(default_usage_cache_dir(&home, opts)))
+        }
+        _ => None,
+    }
+}
+
 pub fn context_from_options(opts: &Value) -> ReaderContext {
     let home = opts
         .get("home")
@@ -39,6 +101,9 @@ pub fn context_from_options(opts: &Value) -> ReaderContext {
         .or_else(|| std::env::current_dir().ok());
     if let Some(cwd) = cwd {
         ctx = ctx.with_cwd(cwd);
+    }
+    if let Some(dir) = usage_cache_dir(opts) {
+        ctx = ctx.with_usage_cache_dir(dir);
     }
     ctx
 }
@@ -186,4 +251,39 @@ pub fn parse_price(value: &Value) -> Result<skopli_core::pricing::ModelPrice, St
 /// `skopli_core::paths`.
 pub fn default_cache_dir() -> String {
     skopli_core::paths::default_cache_dir()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::usage_cache_dir;
+
+    #[test]
+    fn usage_cache_default_honors_explicit_xdg_cache_home() {
+        let opts = json!({
+            "home": "/home/u",
+            "env": {"XDG_CACHE_HOME": "/mnt/fastcache"},
+            "cache": true,
+        });
+        let dir = usage_cache_dir(&opts).unwrap();
+        if cfg!(windows) {
+            assert!(dir.ends_with(std::path::Path::new("skopli").join("cache").join("usage")));
+        } else {
+            assert_eq!(dir, std::path::PathBuf::from("/mnt/fastcache/skopli/usage"));
+        }
+    }
+
+    #[test]
+    fn usage_cache_default_ignores_empty_xdg_cache_home() {
+        let opts = json!({
+            "home": "/home/u",
+            "env": {"XDG_CACHE_HOME": ""},
+            "cache": true,
+        });
+        let dir = usage_cache_dir(&opts).unwrap();
+        if cfg!(all(unix, not(target_os = "macos"))) {
+            assert_eq!(dir, std::path::PathBuf::from("/home/u/.cache/skopli/usage"));
+        }
+    }
 }

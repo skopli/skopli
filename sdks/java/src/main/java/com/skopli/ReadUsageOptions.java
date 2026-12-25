@@ -21,7 +21,34 @@ public record ReadUsageOptions(
         Optional<String> since,
         Optional<String> until,
         Optional<String> tz,
-        boolean excludeSubagents) {
+        boolean excludeSubagents,
+        Optional<UsageCache> cache) {
+
+    /** Persistent usage-cache configuration; an empty {@code dir} uses the platform default. */
+    public record UsageCache(Optional<String> dir) {
+    }
+
+    /** Constructor shape from before the optional cache component was added. */
+    public ReadUsageOptions(
+            Optional<String> home,
+            Map<String, String> env,
+            Optional<String> cwd,
+            Optional<List<Harness>> harnesses,
+            Optional<String> since,
+            Optional<String> until,
+            Optional<String> tz,
+            boolean excludeSubagents) {
+        this(
+                home,
+                env,
+                cwd,
+                harnesses,
+                since,
+                until,
+                tz,
+                excludeSubagents,
+                Optional.empty());
+    }
 
     public static Builder builder() {
         return new Builder();
@@ -47,6 +74,11 @@ public record ReadUsageOptions(
         if (excludeSubagents) {
             m.put("subagents", "exclude");
         }
+        cache.ifPresent(c -> {
+            Map<String, Object> cacheMap = new LinkedHashMap<>();
+            c.dir().ifPresent(v -> cacheMap.put("dir", v));
+            m.put("cache", cacheMap);
+        });
         return m;
     }
 
@@ -60,6 +92,7 @@ public record ReadUsageOptions(
         private String until;
         private String tz;
         private boolean excludeSubagents;
+        private UsageCache cache;
 
         public Builder home(String home) {
             this.home = home;
@@ -114,6 +147,18 @@ public record ReadUsageOptions(
             return this;
         }
 
+        /** Enable the persistent usage cache in the platform default directory. */
+        public Builder cache() {
+            this.cache = new UsageCache(Optional.empty());
+            return this;
+        }
+
+        /** Enable the persistent usage cache in an explicit directory. */
+        public Builder cacheDir(String cacheDir) {
+            this.cache = new UsageCache(Optional.of(cacheDir));
+            return this;
+        }
+
         public ReadUsageOptions build() {
             return new ReadUsageOptions(
                     Optional.ofNullable(home),
@@ -123,7 +168,8 @@ public record ReadUsageOptions(
                     Optional.ofNullable(since),
                     Optional.ofNullable(until),
                     Optional.ofNullable(tz),
-                    excludeSubagents);
+                    excludeSubagents,
+                    Optional.ofNullable(cache));
         }
     }
 }

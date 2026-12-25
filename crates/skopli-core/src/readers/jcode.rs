@@ -29,6 +29,10 @@ impl Reader for JcodeReader {
         let home = jcode_home(ctx.env("JCODE_HOME"), ctx.home());
         read_jcode(&home)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        vec![jcode_home(ctx.env("JCODE_HOME"), ctx.home())]
+    }
 }
 
 /// Resolve the jcode home. `JCODE_HOME` wins when set; otherwise `~/.jcode`.

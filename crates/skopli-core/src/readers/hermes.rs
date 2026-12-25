@@ -25,6 +25,13 @@ impl Reader for HermesReader {
         let paths = hermes_db_paths(&homes);
         read_hermes(&paths)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        super::cache::sqlite_source_paths(&hermes_db_paths(&hermes_homes(
+            ctx.env("HERMES_HOME"),
+            ctx.home(),
+        )))
+    }
 }
 
 /// Resolve the hermes home directories.

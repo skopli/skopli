@@ -22,6 +22,10 @@ impl Reader for CodebuffReader {
         let roots = codebuff_roots(ctx.env("CODEBUFF_DATA_DIR"), ctx.home());
         read_codebuff(&roots)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        codebuff_roots(ctx.env("CODEBUFF_DATA_DIR"), ctx.home())
+    }
 }
 
 /// Resolve codebuff project roots. The `CODEBUFF_DATA_DIR` override

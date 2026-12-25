@@ -39,6 +39,38 @@ fn domain<T>(r: std::result::Result<T, String>) -> Result<T> {
     r.map_err(Error::from_reason)
 }
 
+fn without_position(error: &serde_json::Error) -> String {
+    let message = error.to_string();
+    let suffix = format!(" at line {} column {}", error.line(), error.column());
+    message.strip_suffix(&suffix).unwrap_or(&message).to_owned()
+}
+
+/// Parse wire events directly into typed core values. This avoids building a
+/// duplicate JSON DOM for what is often the largest input across the boundary.
+fn parse_events_json(json: &str) -> Result<Vec<skopli_core::types::UsageEvent>> {
+    let trimmed = json.trim();
+    if trimmed == "null" {
+        return Ok(Vec::new());
+    }
+    if !trimmed.starts_with('[') {
+        return match serde_json::from_str::<Value>(json) {
+            Ok(_) => Err(Error::from_reason("events must be a JSON array")),
+            Err(error) => Err(Error::from_reason(format!(
+                "invalid JSON argument: {error}"
+            ))),
+        };
+    }
+    serde_json::from_str(json).map_err(|error| {
+        let message = match error.classify() {
+            serde_json::error::Category::Syntax | serde_json::error::Category::Eof => {
+                format!("invalid JSON argument: {error}")
+            }
+            _ => without_position(&error),
+        };
+        Error::from_reason(message)
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Synchronous surface
 // ---------------------------------------------------------------------------
@@ -60,7 +92,7 @@ pub fn default_cache_dir() -> String {
 /// is `{ by, tz?, blockMs? }`. Returns a `Rollup[]` JSON string.
 #[napi(js_name = "rollup")]
 pub fn rollup(events_json: String, options_json: String) -> Result<String> {
-    let events = domain(parse::parse_events(&parse_json(&events_json)?))?;
+    let events = parse_events_json(&events_json)?;
     let options = parse_json(&options_json)?;
     let out = domain(pipeline::rollup_events(&events, &options))?;
     to_json(&out)
@@ -87,7 +119,7 @@ pub struct ReadHarnessTask {
 
 #[napi]
 impl Task for ReadHarnessTask {
-    type Output = Value;
+    type Output = String;
     type JsValue = String;
 
     fn compute(&mut self) -> Result<Self::Output> {
@@ -95,7 +127,7 @@ impl Task for ReadHarnessTask {
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
-        to_json(&output)
+        Ok(output)
     }
 }
 
@@ -209,7 +241,7 @@ impl JsPricing {
         events_json: String,
         options_json: String,
     ) -> Result<AsyncTask<PricingTask>> {
-        let events = domain(parse::parse_events(&parse_json(&events_json)?))?;
+        let events = parse_events_json(&events_json)?;
         let options = parse_json(&options_json)?;
         Ok(self.task(move |p| domain(pipeline::price_events(p, &events, &options))))
     }

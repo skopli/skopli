@@ -23,6 +23,14 @@ impl Reader for GooseReader {
         let paths = goose_db_paths(ctx.env("GOOSE_PATH_ROOT"), ctx.env("APPDATA"), ctx.home());
         read_goose(&paths)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        super::cache::sqlite_source_paths(&goose_db_paths(
+            ctx.env("GOOSE_PATH_ROOT"),
+            ctx.env("APPDATA"),
+            ctx.home(),
+        ))
+    }
 }
 
 /// Resolve the goose database paths. `GOOSE_PATH_ROOT` is a single path (never

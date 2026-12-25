@@ -1,16 +1,18 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
 
+use super::cache::{CachedUsageEvent, cached_event, uncached_event};
 use super::reader::{Reader, ReaderContext};
 use super::shared::{
-    JsonlLine, ReaderResult, ReaderWarning, ScanJsonl, as_string, date_parse_ms, dir_exists,
-    file_mtime_iso, finite_number, is_record, list_files, optional_cell, parent_dir_name,
-    read_jsonl_lines, required_cell, scan_jsonl,
+    ByteLines, ReaderResult, ReaderWarning, date_parse_ms, dir_exists, file_mtime_iso, list_files,
+    map_chunks, non_object_methods, parent_dir_name, read_files_chunked_cached,
 };
 use crate::time::to_iso_string;
-use crate::types::{TokenCounts, UsageEvent};
+use crate::types::{
+    CellValue, ScalarValue, TokenCounts, UsageEvent, ValidatedIgnoredAny, scalar_f64, scalar_string,
+};
 
 /// Copilot CLI records usage in two places: the always-on session state
 /// (`~/.copilot/session-state/<id>/events.jsonl`, one `session.usage_record`
@@ -27,7 +29,10 @@ impl Reader for CopilotReader {
     }
 
     fn read(&self, ctx: &ReaderContext) -> ReaderResult {
-        let mut result = read_copilot_session_state(&copilot_session_state_root(ctx.home()));
+        let mut result = read_copilot_session_state_cached(
+            &copilot_session_state_root(ctx.home()),
+            ctx.usage_cache_dir(),
+        );
         let owned: HashSet<&str> = result
             .events
             .iter()
@@ -36,11 +41,19 @@ impl Reader for CopilotReader {
         let otel = read_otel(
             &copilot_otel_root(ctx.env("COPILOT_OTEL_FILE_EXPORTER_PATH"), ctx.home()),
             (!owned.is_empty()).then_some(&owned),
+            ctx.usage_cache_dir(),
         );
         result.events.extend(otel.events);
         result.skipped.extend(otel.skipped);
         result.warnings.extend(otel.warnings);
         result
+    }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        vec![
+            copilot_session_state_root(ctx.home()),
+            copilot_otel_root(ctx.env("COPILOT_OTEL_FILE_EXPORTER_PATH"), ctx.home()),
+        ]
     }
 }
 
@@ -48,43 +61,314 @@ pub fn copilot_session_state_root(home: &Path) -> PathBuf {
     home.join(".copilot").join("session-state")
 }
 
+fn unreadable_file_result(file: &str) -> ReaderResult {
+    ReaderResult {
+        events: Vec::new(),
+        skipped: vec![file.to_owned()],
+        warnings: vec![ReaderWarning {
+            message: format!("skipping unreadable file {file}\n"),
+        }],
+    }
+}
+
+fn read_session_state_file(file: &str) -> ReaderResult {
+    let mut result = ReaderResult::default();
+    let handle = match std::fs::File::open(file) {
+        Ok(handle) => handle,
+        Err(_) => return unreadable_file_result(file),
+    };
+    let mut lines = ByteLines::new(handle);
+    let mut session = SessionHeader::default();
+    let mut index = 0_usize;
+    loop {
+        let raw = match lines.next_line() {
+            Ok(Some(raw)) => raw,
+            Ok(None) => break,
+            Err(_) => return unreadable_file_result(file),
+        };
+        let line = match std::str::from_utf8(raw) {
+            Ok(line) => line.trim(),
+            Err(_) => return unreadable_file_result(file),
+        };
+        if line.is_empty() {
+            index += 1;
+            continue;
+        }
+        let line = match serde_json::from_str::<CopilotLineValue>(line) {
+            Ok(value) => value,
+            Err(_) => {
+                let loc = format!("{file}:{}", index + 1);
+                result.warnings.push(ReaderWarning {
+                    message: format!("skipping malformed line {loc}\n"),
+                });
+                result.skipped.push(loc);
+                index += 1;
+                continue;
+            }
+        };
+        let CopilotLineValue::Object(line) = line else {
+            index += 1;
+            continue;
+        };
+        match scalar_string(&line.kind).as_deref() {
+            Some("session.start") => {
+                if let Some(data) = line.data.as_ref() {
+                    session = SessionHeader::parse_select(data);
+                }
+            }
+            Some("session.usage_record") => {
+                let session_id = session.id.clone().unwrap_or_else(|| parent_dir_name(file));
+                match usage_record_event_select(&line, &session_id, session.workspace.clone()) {
+                    Some(event) => result.events.push(event),
+                    None => {
+                        let location = format!("{file}:{}", index + 1);
+                        result.skipped.push(location.clone());
+                        result.warnings.push(ReaderWarning {
+                            message: format!(
+                                "skipping malformed copilot usage record {location}\n"
+                            ),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    result
+}
+
 /// Read `events.jsonl` session logs under the session-state root. The
 /// `session.start` record names the session and its working directory; each
 /// `session.usage_record` carries one request's model and token counts.
 pub fn read_copilot_session_state(root: &Path) -> ReaderResult {
-    let mut result = ReaderResult::default();
-    for file in list_files(root, |name| name == "events.jsonl") {
-        let Some(lines) = read_jsonl_lines(&file, &mut result.skipped, &mut result.warnings) else {
-            continue;
-        };
-        let mut session = SessionHeader::default();
-        for line in lines {
-            match line.value.get("type").and_then(Value::as_str) {
-                Some("session.start") => {
-                    if let Some(data) = line.value.get("data") {
-                        session = SessionHeader::parse(data);
-                    }
+    read_copilot_session_state_cached(root, None)
+}
+
+pub fn read_copilot_session_state_cached(root: &Path, cache_dir: Option<&Path>) -> ReaderResult {
+    let files = list_files(root, |name| name == "events.jsonl");
+    read_files_chunked_cached(
+        &files,
+        "copilot-session-state",
+        cache_dir,
+        |file, skipped, warnings| {
+            let result = read_session_state_file(file);
+            skipped.extend(result.skipped);
+            warnings.extend(result.warnings);
+            result.events
+        },
+    )
+}
+
+#[derive(Default)]
+struct CopilotUsage {
+    model: Option<ScalarValue>,
+    input_tokens: Option<CellValue>,
+    output_tokens: Option<CellValue>,
+    cache_read_tokens: Option<CellValue>,
+    cache_write_tokens: Option<CellValue>,
+}
+
+enum CopilotUsageValue {
+    Object(CopilotUsage),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for CopilotUsageValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(CopilotUsageVisitor)
+    }
+}
+
+struct CopilotUsageVisitor;
+
+impl<'de> serde::de::Visitor<'de> for CopilotUsageVisitor {
+    type Value = CopilotUsageValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("copilot usage")
+    }
+
+    non_object_methods!(CopilotUsageValue::Other);
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut out = CopilotUsage::default();
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "model" => out.model = Some(map.next_value::<ScalarValue>()?),
+                "inputTokens" => out.input_tokens = Some(map.next_value::<CellValue>()?),
+                "outputTokens" => out.output_tokens = Some(map.next_value::<CellValue>()?),
+                "cacheReadTokens" => out.cache_read_tokens = Some(map.next_value::<CellValue>()?),
+                "cacheWriteTokens" => out.cache_write_tokens = Some(map.next_value::<CellValue>()?),
+                _ => {
+                    map.next_value::<ValidatedIgnoredAny>()?;
                 }
-                Some("session.usage_record") => {
-                    let session_id = session.id.clone().unwrap_or_else(|| parent_dir_name(&file));
-                    match usage_record_event(&line.value, &session_id, session.workspace.clone()) {
-                        Some(event) => result.events.push(event),
-                        None => {
-                            let location = format!("{file}:{}", line.index + 1);
-                            result.skipped.push(location.clone());
-                            result.warnings.push(ReaderWarning {
-                                message: format!(
-                                    "skipping malformed copilot usage record {location}\n"
-                                ),
-                            });
-                        }
-                    }
-                }
-                _ => {}
             }
         }
+        Ok(CopilotUsageValue::Object(out))
     }
-    result
+}
+
+#[derive(Default)]
+struct CopilotContext {
+    cwd: Option<ScalarValue>,
+}
+
+enum CopilotContextValue {
+    Object(CopilotContext),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for CopilotContextValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(CopilotContextVisitor)
+    }
+}
+
+struct CopilotContextVisitor;
+
+impl<'de> serde::de::Visitor<'de> for CopilotContextVisitor {
+    type Value = CopilotContextValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("copilot context")
+    }
+
+    non_object_methods!(CopilotContextValue::Other);
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut out = CopilotContext::default();
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "cwd" => out.cwd = Some(map.next_value::<ScalarValue>()?),
+                _ => {
+                    map.next_value::<ValidatedIgnoredAny>()?;
+                }
+            }
+        }
+        Ok(CopilotContextValue::Object(out))
+    }
+}
+
+#[derive(Default)]
+struct CopilotData {
+    session_id: Option<ScalarValue>,
+    context: Option<CopilotContextValue>,
+    usage: Option<CopilotUsageValue>,
+}
+
+enum CopilotDataValue {
+    Object(CopilotData),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for CopilotDataValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(CopilotDataVisitor)
+    }
+}
+
+struct CopilotDataVisitor;
+
+impl<'de> serde::de::Visitor<'de> for CopilotDataVisitor {
+    type Value = CopilotDataValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("copilot event data")
+    }
+
+    non_object_methods!(CopilotDataValue::Other);
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut out = CopilotData::default();
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "sessionId" => out.session_id = Some(map.next_value::<ScalarValue>()?),
+                "context" => out.context = Some(map.next_value::<CopilotContextValue>()?),
+                "usage" => out.usage = Some(map.next_value::<CopilotUsageValue>()?),
+                _ => {
+                    map.next_value::<ValidatedIgnoredAny>()?;
+                }
+            }
+        }
+        Ok(CopilotDataValue::Object(out))
+    }
+}
+
+struct CopilotLine {
+    kind: Option<ScalarValue>,
+    id: Option<ScalarValue>,
+    timestamp: Option<ScalarValue>,
+    data: Option<CopilotDataValue>,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum CopilotLineValue {
+    Object(CopilotLine),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for CopilotLineValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(CopilotLineVisitor)
+    }
+}
+
+struct CopilotLineVisitor;
+
+impl<'de> serde::de::Visitor<'de> for CopilotLineVisitor {
+    type Value = CopilotLineValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("copilot session-state line")
+    }
+
+    non_object_methods!(CopilotLineValue::Other);
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut out = CopilotLine {
+            kind: None,
+            id: None,
+            timestamp: None,
+            data: None,
+        };
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "type" => out.kind = Some(map.next_value::<ScalarValue>()?),
+                "id" => out.id = Some(map.next_value::<ScalarValue>()?),
+                "timestamp" => out.timestamp = Some(map.next_value::<ScalarValue>()?),
+                "data" => out.data = Some(map.next_value::<CopilotDataValue>()?),
+                _ => {
+                    map.next_value::<ValidatedIgnoredAny>()?;
+                }
+            }
+        }
+        Ok(CopilotLineValue::Object(out))
+    }
 }
 
 #[derive(Default)]
@@ -94,44 +378,54 @@ struct SessionHeader {
 }
 
 impl SessionHeader {
-    fn parse(data: &Value) -> Self {
+    fn parse_select(data: &CopilotDataValue) -> Self {
+        let CopilotDataValue::Object(data) = data else {
+            return SessionHeader::default();
+        };
+        let workspace = match data.context.as_ref() {
+            Some(CopilotContextValue::Object(context)) => scalar_string(&context.cwd),
+            _ => None,
+        };
         SessionHeader {
-            id: data.get("sessionId").and_then(as_string),
-            workspace: data
-                .get("context")
-                .and_then(|c| c.get("cwd"))
-                .and_then(as_string),
+            id: scalar_string(&data.session_id),
+            workspace,
         }
     }
 }
 
-fn usage_record_event(
-    record: &Value,
+fn usage_record_event_select(
+    record: &CopilotLine,
     session_id: &str,
     workspace: Option<String>,
 ) -> Option<UsageEvent> {
-    let usage = record.get("data")?.get("usage")?;
-    let timestamp = record
-        .get("timestamp")
-        .and_then(as_string)
+    let usage_value = match record.data.as_ref() {
+        Some(CopilotDataValue::Object(data)) => data.usage.as_ref(),
+        _ => None,
+    }?;
+    let usage = match usage_value {
+        CopilotUsageValue::Object(usage) => usage,
+        CopilotUsageValue::Other => return None,
+    };
+    let timestamp = scalar_string(&record.timestamp)
         .and_then(|t| date_parse_ms(t.trim()))
         .and_then(to_iso_string)?;
     // `inputTokens` is the server's prompt count and includes the cached prefix, like the
     // OTel `gen_ai.usage.input_tokens`; `input` is the uncached part.
-    let cache_read = optional_cell(usage.get("cacheReadTokens"))?;
+    let cache_read = crate::types::optional_cell_value(usage.cache_read_tokens.as_ref())?;
     Some(UsageEvent {
         harness: "copilot".to_owned(),
         timestamp,
         session_id: session_id.to_owned(),
-        message_id: format!("{session_id}:{}", record.get("id").and_then(as_string)?),
+        message_id: format!("{session_id}:{}", scalar_string(&record.id)?),
         turn: false,
         subagent: false,
-        model: usage.get("model").and_then(as_string)?,
+        model: scalar_string(&usage.model)?,
         tokens: TokenCounts {
-            input: required_cell(usage.get("inputTokens"))?.saturating_sub(cache_read),
-            output: required_cell(usage.get("outputTokens"))?,
+            input: crate::types::required_cell_value(usage.input_tokens.as_ref())?
+                .saturating_sub(cache_read),
+            output: crate::types::required_cell_value(usage.output_tokens.as_ref())?,
             cache_read,
-            cache_write: optional_cell(usage.get("cacheWriteTokens"))?,
+            cache_write: crate::types::optional_cell_value(usage.cache_write_tokens.as_ref())?,
             cache_write1h: None,
             reasoning: 0,
         },
@@ -153,90 +447,460 @@ pub fn copilot_otel_root(config: Option<&str>, home: &Path) -> PathBuf {
     home.join(".copilot").join("otel")
 }
 
-fn attribute_number(attributes: &Value, names: &[&str]) -> Option<f64> {
-    for name in names {
-        let value = attributes.get(*name);
-        if let Some(v) = value {
-            if let Some(direct) = finite_number(v) {
-                return Some(direct);
-            }
-            if is_record(v)
-                && let Some(nested) = v.get("value").and_then(finite_number)
-            {
-                return Some(nested);
-            }
-        }
-    }
-    None
-}
-
-fn attribute_string(attributes: &Value, names: &[&str]) -> Option<String> {
-    for name in names {
-        let value = attributes.get(*name);
-        if let Some(v) = value {
-            if let Some(direct) = as_string(v)
-                && !direct.is_empty()
-            {
-                return Some(direct);
-            }
-            if is_record(v)
-                && let Some(nested) = v.get("value").and_then(as_string)
-                && !nested.is_empty()
-            {
-                return Some(nested);
-            }
-        }
-    }
-    None
-}
-
 fn all_zeros(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b == b'0')
 }
 
-fn identity(raw: &Value, name: &str) -> Option<String> {
-    if let Some(direct) = raw.get(name).and_then(as_string)
-        && !direct.is_empty()
-        && !all_zeros(&direct)
+enum OtelAttributeValue {
+    Scalar(ScalarValue),
+    ObjectValue(Option<ScalarValue>),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for OtelAttributeValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
     {
-        return Some(direct);
+        deserializer.deserialize_any(OtelAttributeVisitor)
     }
-    let context = raw.get("spanContext");
-    let context = match context {
-        Some(c) if is_record(c) => c,
-        _ => return None,
-    };
-    match context.get(name).and_then(as_string) {
-        Some(nested) if !nested.is_empty() && !all_zeros(&nested) => Some(nested),
+}
+
+struct OtelAttributeVisitor;
+
+impl<'de> serde::de::Visitor<'de> for OtelAttributeVisitor {
+    type Value = OtelAttributeValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an OTel attribute")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(OtelAttributeValue::Scalar(ScalarValue::Bool(value)))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(OtelAttributeValue::Scalar(ScalarValue::Number(
+            crate::types::NumberValue::I64(value),
+        )))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(OtelAttributeValue::Scalar(ScalarValue::Number(
+            crate::types::NumberValue::U64(value),
+        )))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+        Ok(OtelAttributeValue::Scalar(ScalarValue::Number(
+            crate::types::NumberValue::F64(value),
+        )))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(OtelAttributeValue::Scalar(ScalarValue::String(
+            value.to_owned(),
+        )))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(OtelAttributeValue::Scalar(ScalarValue::String(value)))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(OtelAttributeValue::Other)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(OtelAttributeValue::Other)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq.next_element::<ValidatedIgnoredAny>()?.is_some() {}
+        Ok(OtelAttributeValue::Other)
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut value = None;
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            if key.as_ref() == "value" {
+                value = Some(map.next_value::<ScalarValue>()?);
+            } else {
+                map.next_value::<ValidatedIgnoredAny>()?;
+            }
+        }
+        Ok(OtelAttributeValue::ObjectValue(value))
+    }
+}
+
+struct OtelAttributes {
+    values: HashMap<String, OtelAttributeValue>,
+    has_usage: bool,
+}
+
+enum OtelAttributesValue {
+    Object(OtelAttributes),
+    Other,
+}
+
+const OTEL_ATTRIBUTE_KEYS: &[&str] = &[
+    "event.name",
+    "gen_ai.conversation.id",
+    "gen_ai.operation.name",
+    "gen_ai.request.model",
+    "gen_ai.response.id",
+    "gen_ai.response.model",
+    "github.copilot.interaction_id",
+    "copilot_chat.session_id",
+];
+
+impl<'de> serde::Deserialize<'de> for OtelAttributesValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(OtelAttributesVisitor)
+    }
+}
+
+struct OtelAttributesVisitor;
+
+impl<'de> serde::de::Visitor<'de> for OtelAttributesVisitor {
+    type Value = OtelAttributesValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("OTel attributes")
+    }
+
+    non_object_methods!(OtelAttributesValue::Other);
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut values = HashMap::new();
+        let mut has_usage = false;
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            let key = key.as_ref();
+            if key.starts_with("gen_ai.usage.") || OTEL_ATTRIBUTE_KEYS.contains(&key) {
+                has_usage |= key.starts_with("gen_ai.usage.");
+                values.insert(key.to_owned(), map.next_value::<OtelAttributeValue>()?);
+            } else {
+                map.next_value::<ValidatedIgnoredAny>()?;
+            }
+        }
+        Ok(OtelAttributesValue::Object(OtelAttributes {
+            values,
+            has_usage,
+        }))
+    }
+}
+
+fn otel_attr_number(attributes: &OtelAttributes, names: &[&str]) -> Option<f64> {
+    for name in names {
+        if let Some(value) = attributes.values.get(*name) {
+            match value {
+                OtelAttributeValue::Scalar(value) => {
+                    if let Some(number) = scalar_f64(value) {
+                        return Some(number);
+                    }
+                }
+                OtelAttributeValue::ObjectValue(value) => {
+                    if let Some(number) = value.as_ref().and_then(scalar_f64) {
+                        return Some(number);
+                    }
+                }
+                OtelAttributeValue::Other => {}
+            }
+        }
+    }
+    None
+}
+
+fn otel_attr_string(attributes: &OtelAttributes, names: &[&str]) -> Option<String> {
+    for name in names {
+        if let Some(value) = attributes.values.get(*name) {
+            match value {
+                OtelAttributeValue::Scalar(ScalarValue::String(value)) if !value.is_empty() => {
+                    return Some(value.clone());
+                }
+                OtelAttributeValue::ObjectValue(Some(ScalarValue::String(value)))
+                    if !value.is_empty() =>
+                {
+                    return Some(value.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+enum OtelTimeValue {
+    Scalar(ScalarValue),
+    HrTime(Option<ScalarValue>, Option<ScalarValue>),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for OtelTimeValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(OtelTimeVisitor)
+    }
+}
+
+struct OtelTimeVisitor;
+
+impl<'de> serde::de::Visitor<'de> for OtelTimeVisitor {
+    type Value = OtelTimeValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an OTel timestamp")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(OtelTimeValue::Scalar(ScalarValue::Bool(value)))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(OtelTimeValue::Scalar(ScalarValue::Number(
+            crate::types::NumberValue::I64(value),
+        )))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(OtelTimeValue::Scalar(ScalarValue::Number(
+            crate::types::NumberValue::U64(value),
+        )))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+        Ok(OtelTimeValue::Scalar(ScalarValue::Number(
+            crate::types::NumberValue::F64(value),
+        )))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(OtelTimeValue::Scalar(ScalarValue::String(value.to_owned())))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(OtelTimeValue::Scalar(ScalarValue::String(value)))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(OtelTimeValue::Other)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(OtelTimeValue::Other)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let first = seq.next_element::<ScalarValue>()?;
+        let second = seq.next_element::<ScalarValue>()?;
+        let mut count = first.iter().count() + second.iter().count();
+        while seq.next_element::<ValidatedIgnoredAny>()?.is_some() {
+            count += 1;
+        }
+        if count == 2 {
+            Ok(OtelTimeValue::HrTime(first, second))
+        } else {
+            Ok(OtelTimeValue::Other)
+        }
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        while map
+            .next_entry::<ValidatedIgnoredAny, ValidatedIgnoredAny>()?
+            .is_some()
+        {}
+        Ok(OtelTimeValue::Other)
+    }
+}
+
+fn scalar_i64(value: &ScalarValue) -> Option<i64> {
+    match value {
+        ScalarValue::Number(crate::types::NumberValue::I64(value)) => Some(*value),
+        ScalarValue::Number(crate::types::NumberValue::U64(value)) => i64::try_from(*value).ok(),
         _ => None,
     }
 }
 
-/// The first parseable of startTime/timestamp/time re-serialized as ISO, else
-/// the fallback.
-fn timestamp(raw: &Value, fallback: &str) -> String {
-    ["startTime", "timestamp", "time"]
+fn otel_epoch_ms(value: &Option<OtelTimeValue>) -> Option<i64> {
+    match value.as_ref()? {
+        OtelTimeValue::Scalar(ScalarValue::String(value)) => date_parse_ms(value.trim()),
+        OtelTimeValue::HrTime(Some(seconds), Some(nanos)) => scalar_i64(seconds)?
+            .checked_mul(1000)?
+            .checked_add(scalar_i64(nanos)? / 1_000_000),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct OtelSpanContext {
+    trace_id: Option<ScalarValue>,
+    span_id: Option<ScalarValue>,
+}
+
+enum OtelSpanContextValue {
+    Object(OtelSpanContext),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for OtelSpanContextValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(OtelSpanContextVisitor)
+    }
+}
+
+struct OtelSpanContextVisitor;
+
+impl<'de> serde::de::Visitor<'de> for OtelSpanContextVisitor {
+    type Value = OtelSpanContextValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("OTel span context")
+    }
+
+    non_object_methods!(OtelSpanContextValue::Other);
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut out = OtelSpanContext::default();
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "traceId" => out.trace_id = Some(map.next_value::<ScalarValue>()?),
+                "spanId" => out.span_id = Some(map.next_value::<ScalarValue>()?),
+                _ => {
+                    map.next_value::<ValidatedIgnoredAny>()?;
+                }
+            }
+        }
+        Ok(OtelSpanContextValue::Object(out))
+    }
+}
+
+#[derive(Default)]
+struct OtelLine {
+    kind: Option<ScalarValue>,
+    name: Option<ScalarValue>,
+    body: Option<ScalarValue>,
+    trace_id: Option<ScalarValue>,
+    span_id: Option<ScalarValue>,
+    start_time: Option<OtelTimeValue>,
+    timestamp: Option<OtelTimeValue>,
+    time: Option<OtelTimeValue>,
+    span_context: Option<OtelSpanContextValue>,
+    attributes: Option<OtelAttributesValue>,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum OtelLineValue {
+    Object(OtelLine),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for OtelLineValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(OtelLineVisitor)
+    }
+}
+
+struct OtelLineVisitor;
+
+impl<'de> serde::de::Visitor<'de> for OtelLineVisitor {
+    type Value = OtelLineValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("copilot OTel line")
+    }
+
+    non_object_methods!(OtelLineValue::Other);
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut out = OtelLine::default();
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "type" => out.kind = Some(map.next_value::<ScalarValue>()?),
+                "name" => out.name = Some(map.next_value::<ScalarValue>()?),
+                "body" => out.body = Some(map.next_value::<ScalarValue>()?),
+                "traceId" => out.trace_id = Some(map.next_value::<ScalarValue>()?),
+                "spanId" => out.span_id = Some(map.next_value::<ScalarValue>()?),
+                "startTime" => out.start_time = Some(map.next_value::<OtelTimeValue>()?),
+                "timestamp" => out.timestamp = Some(map.next_value::<OtelTimeValue>()?),
+                "time" => out.time = Some(map.next_value::<OtelTimeValue>()?),
+                "spanContext" => out.span_context = Some(map.next_value::<OtelSpanContextValue>()?),
+                "attributes" => out.attributes = Some(map.next_value::<OtelAttributesValue>()?),
+                _ => {
+                    map.next_value::<ValidatedIgnoredAny>()?;
+                }
+            }
+        }
+        Ok(OtelLineValue::Object(out))
+    }
+}
+
+fn otel_identity(line: &OtelLine, trace: bool) -> Option<String> {
+    let (direct, nested) = if trace {
+        (
+            scalar_string(&line.trace_id),
+            match line.span_context.as_ref() {
+                Some(OtelSpanContextValue::Object(context)) => scalar_string(&context.trace_id),
+                _ => None,
+            },
+        )
+    } else {
+        (
+            scalar_string(&line.span_id),
+            match line.span_context.as_ref() {
+                Some(OtelSpanContextValue::Object(context)) => scalar_string(&context.span_id),
+                _ => None,
+            },
+        )
+    };
+    for value in [direct, nested] {
+        if let Some(value) = value
+            && !value.is_empty()
+            && !all_zeros(&value)
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn otel_timestamp(line: &OtelLine, fallback: &str) -> String {
+    [&line.start_time, &line.timestamp, &line.time]
         .into_iter()
-        .filter_map(|name| raw.get(name))
-        .find_map(epoch_ms)
+        .find_map(otel_epoch_ms)
         .and_then(to_iso_string)
         .unwrap_or_else(|| fallback.to_owned())
-}
-
-/// An ISO 8601 string or the OTel JS SDK's hrtime tuple `[seconds, nanos]`
-/// (the file exporter's span time shape) as epoch milliseconds.
-fn epoch_ms(value: &Value) -> Option<i64> {
-    match value {
-        Value::String(s) => date_parse_ms(s.trim()),
-        Value::Array(parts) => match parts.as_slice() {
-            [seconds, nanos] => seconds
-                .as_i64()?
-                .checked_mul(1000)?
-                .checked_add(nanos.as_i64()? / 1_000_000),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 /// A parsed OTel usage candidate before source-priority selection. `model` is
@@ -255,6 +919,44 @@ struct Candidate {
     inclusive_input: f64,
 }
 
+#[derive(Serialize, Deserialize)]
+struct CachedCandidate {
+    event: CachedUsageEvent,
+    model: Option<String>,
+    names_session: bool,
+    location: String,
+    source: i32,
+    trace_id: String,
+    response_id: Option<String>,
+    inclusive_input: f64,
+}
+
+fn cached_candidate(candidate: &Candidate) -> CachedCandidate {
+    CachedCandidate {
+        event: cached_event(&candidate.event),
+        model: candidate.model.clone(),
+        names_session: candidate.names_session,
+        location: candidate.location.clone(),
+        source: candidate.source,
+        trace_id: candidate.trace_id.clone(),
+        response_id: candidate.response_id.clone(),
+        inclusive_input: candidate.inclusive_input,
+    }
+}
+
+fn uncached_candidate(candidate: CachedCandidate) -> Candidate {
+    Candidate {
+        event: uncached_event(candidate.event),
+        model: candidate.model,
+        names_session: candidate.names_session,
+        location: candidate.location,
+        source: candidate.source,
+        trace_id: candidate.trace_id,
+        response_id: candidate.response_id,
+        inclusive_input: candidate.inclusive_input,
+    }
+}
+
 fn malformed(location: &str, skipped: &mut Vec<String>, warnings: &mut Vec<ReaderWarning>) {
     skipped.push(location.to_owned());
     warnings.push(ReaderWarning {
@@ -262,15 +964,216 @@ fn malformed(location: &str, skipped: &mut Vec<String>, warnings: &mut Vec<Reade
     });
 }
 
+struct OtelFileScan {
+    candidates: Vec<Candidate>,
+    line_skipped: Vec<String>,
+    line_warnings: Vec<ReaderWarning>,
+    candidate_skipped: Vec<String>,
+    candidate_warnings: Vec<ReaderWarning>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedOtelFileScan {
+    candidates: Vec<CachedCandidate>,
+    line_skipped: Vec<String>,
+    line_warnings: Vec<String>,
+    candidate_skipped: Vec<String>,
+    candidate_warnings: Vec<String>,
+}
+
+fn cached_otel_scan(scan: &OtelFileScan) -> CachedOtelFileScan {
+    CachedOtelFileScan {
+        candidates: scan.candidates.iter().map(cached_candidate).collect(),
+        line_skipped: scan.line_skipped.clone(),
+        line_warnings: scan
+            .line_warnings
+            .iter()
+            .map(|warning| warning.message.clone())
+            .collect(),
+        candidate_skipped: scan.candidate_skipped.clone(),
+        candidate_warnings: scan
+            .candidate_warnings
+            .iter()
+            .map(|warning| warning.message.clone())
+            .collect(),
+    }
+}
+
+fn uncached_otel_scan(scan: CachedOtelFileScan) -> OtelFileScan {
+    OtelFileScan {
+        candidates: scan
+            .candidates
+            .into_iter()
+            .map(uncached_candidate)
+            .collect(),
+        line_skipped: scan.line_skipped,
+        line_warnings: scan
+            .line_warnings
+            .into_iter()
+            .map(|message| ReaderWarning { message })
+            .collect(),
+        candidate_skipped: scan.candidate_skipped,
+        candidate_warnings: scan
+            .candidate_warnings
+            .into_iter()
+            .map(|message| ReaderWarning { message })
+            .collect(),
+    }
+}
+
+fn unreadable_otel_scan(file: &str) -> OtelFileScan {
+    OtelFileScan {
+        candidates: Vec::new(),
+        line_skipped: vec![file.to_owned()],
+        line_warnings: vec![ReaderWarning {
+            message: format!("skipping unreadable file {file}\n"),
+        }],
+        candidate_skipped: Vec::new(),
+        candidate_warnings: Vec::new(),
+    }
+}
+
+fn process_otel_batch(
+    file: &str,
+    fallback: &str,
+    parallel_lines: bool,
+    batch: &[(usize, String)],
+    scan: &mut OtelFileScan,
+) {
+    let parse_line = |(index, line): &(usize, String)| {
+        (*index, serde_json::from_str::<OtelLineValue>(line).ok())
+    };
+    let parsed: Vec<(usize, Option<OtelLineValue>)> = if parallel_lines {
+        map_chunks(batch, |chunk| {
+            chunk.iter().map(parse_line).collect::<Vec<_>>()
+        })
+        .into_iter()
+        .flatten()
+        .collect()
+    } else {
+        batch.iter().map(parse_line).collect()
+    };
+    for (index, value) in &parsed {
+        if value.is_none() {
+            let loc = format!("{file}:{}", index + 1);
+            scan.line_warnings.push(ReaderWarning {
+                message: format!("skipping malformed line {loc}\n"),
+            });
+            scan.line_skipped.push(loc);
+        }
+    }
+    for (index, value) in parsed.into_iter() {
+        let Some(value) = value else {
+            continue;
+        };
+        if let Some(candidate) = parse_candidate_select(
+            index,
+            &value,
+            file,
+            fallback,
+            &mut scan.candidate_skipped,
+            &mut scan.candidate_warnings,
+        ) {
+            scan.candidates.push(candidate);
+        }
+    }
+}
+
+fn scan_otel_file_uncached(file: &str, parallel_lines: bool) -> OtelFileScan {
+    const BATCH_BYTES: usize = 1024 * 1024;
+    const BATCH_LINES: usize = 2048;
+
+    let mut scan = OtelFileScan {
+        candidates: Vec::new(),
+        line_skipped: Vec::new(),
+        line_warnings: Vec::new(),
+        candidate_skipped: Vec::new(),
+        candidate_warnings: Vec::new(),
+    };
+    let handle = match std::fs::File::open(file) {
+        Ok(handle) => handle,
+        Err(_) => return unreadable_otel_scan(file),
+    };
+    let fallback = file_mtime_iso(file);
+    let mut lines = ByteLines::new(handle);
+    let mut batch: Vec<(usize, String)> = Vec::new();
+    let mut batch_bytes = 0_usize;
+    let mut index = 0_usize;
+    loop {
+        let raw = match lines.next_line() {
+            Ok(Some(raw)) => raw,
+            Ok(None) => break,
+            Err(_) => return unreadable_otel_scan(file),
+        };
+        let line = match std::str::from_utf8(raw) {
+            Ok(line) => line.trim(),
+            Err(_) => return unreadable_otel_scan(file),
+        };
+        if !line.is_empty() {
+            if parallel_lines {
+                batch_bytes += line.len() + 1;
+                batch.push((index, line.to_owned()));
+            } else {
+                match serde_json::from_str::<OtelLineValue>(line) {
+                    Ok(value) => {
+                        if let Some(candidate) = parse_candidate_select(
+                            index,
+                            &value,
+                            file,
+                            &fallback,
+                            &mut scan.candidate_skipped,
+                            &mut scan.candidate_warnings,
+                        ) {
+                            scan.candidates.push(candidate);
+                        }
+                    }
+                    Err(_) => {
+                        let loc = format!("{file}:{}", index + 1);
+                        scan.line_warnings.push(ReaderWarning {
+                            message: format!("skipping malformed line {loc}\n"),
+                        });
+                        scan.line_skipped.push(loc);
+                    }
+                }
+            }
+        }
+        index += 1;
+        if batch_bytes >= BATCH_BYTES || batch.len() >= BATCH_LINES {
+            process_otel_batch(file, &fallback, parallel_lines, &batch, &mut scan);
+            batch.clear();
+            batch_bytes = 0;
+        }
+    }
+    if !batch.is_empty() {
+        process_otel_batch(file, &fallback, parallel_lines, &batch, &mut scan);
+    }
+    scan
+}
+
+fn scan_otel_file(file: &str, parallel_lines: bool, cache_dir: Option<&Path>) -> OtelFileScan {
+    super::cache::read_custom_file_with_cache(
+        file,
+        "copilot-otel",
+        cache_dir,
+        || scan_otel_file_uncached(file, parallel_lines),
+        |scan| bincode::serialize(&cached_otel_scan(scan)).ok(),
+        |bytes| {
+            bincode::deserialize::<CachedOtelFileScan>(bytes)
+                .ok()
+                .map(uncached_otel_scan)
+        },
+    )
+}
+
 /// Read all copilot usage events from the given root.
 pub fn read_copilot_otel(root: &Path) -> ReaderResult {
-    read_otel(root, None)
+    read_otel(root, None, None)
 }
 
 /// Read the OTel usage events under `root`. `owned` is the set of sessions the
 /// session state records when it records any: their events are already
 /// counted, and an event naming no session is dropped with a diagnostic.
-fn read_otel(root: &Path, owned: Option<&HashSet<&str>>) -> ReaderResult {
+fn read_otel(root: &Path, owned: Option<&HashSet<&str>>, cache_dir: Option<&Path>) -> ReaderResult {
     let mut skipped: Vec<String> = Vec::new();
     let mut warnings: Vec<ReaderWarning> = Vec::new();
 
@@ -284,22 +1187,26 @@ fn read_otel(root: &Path, owned: Option<&HashSet<&str>>) -> ReaderResult {
         vec![root_str]
     };
 
-    // scan_jsonl's parse closure needs to push skip diagnostics; collect them
-    // into a side channel and merge after.
+    let parallel_lines = files.len() == 1;
+    let scans: Vec<OtelFileScan> = map_chunks(&files, |chunk| {
+        chunk
+            .iter()
+            .map(|file| scan_otel_file(file, parallel_lines, cache_dir))
+            .collect::<Vec<_>>()
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    let mut values = Vec::new();
     let mut inner_skipped: Vec<String> = Vec::new();
     let mut inner_warnings: Vec<ReaderWarning> = Vec::new();
-    let mut parse = |line: &JsonlLine, file: &str| -> Option<Candidate> {
-        parse_candidate(line, file, &mut inner_skipped, &mut inner_warnings)
-    };
-    let values = scan_jsonl(
-        ScanJsonl {
-            files: &files,
-            parse: &mut parse,
-            dedup_key: None,
-        },
-        &mut skipped,
-        &mut warnings,
-    );
+    for scan in scans {
+        values.extend(scan.candidates);
+        skipped.extend(scan.line_skipped);
+        warnings.extend(scan.line_warnings);
+        inner_skipped.extend(scan.candidate_skipped);
+        inner_warnings.extend(scan.candidate_warnings);
+    }
     skipped.extend(inner_skipped);
     warnings.extend(inner_warnings);
 
@@ -404,34 +1311,30 @@ fn read_otel(root: &Path, owned: Option<&HashSet<&str>>) -> ReaderResult {
     }
 }
 
-/// Parse one OTel line into a usage candidate.
-fn parse_candidate(
-    line: &JsonlLine,
+/// Parse one selective OTel line into a usage candidate.
+fn parse_candidate_select(
+    index: usize,
+    value: &OtelLineValue,
     file: &str,
+    fallback_timestamp: &str,
     skipped: &mut Vec<String>,
     warnings: &mut Vec<ReaderWarning>,
 ) -> Option<Candidate> {
-    let value = &line.value;
-    let location = format!("{file}:{}", line.index + 1);
-    if !is_record(value) {
+    let location = format!("{file}:{}", index + 1);
+    let OtelLineValue::Object(value) = value else {
         return None;
-    }
-    let attributes = value.get("attributes");
-    let attributes = match attributes {
-        Some(a) if is_record(a) => a,
+    };
+    let attributes = match value.attributes.as_ref() {
+        Some(OtelAttributesValue::Object(attributes)) => attributes,
         _ => return None,
     };
-    let has_usage = attributes
-        .as_object()
-        .map(|m| m.keys().any(|k| k.starts_with("gen_ai.usage.")))
-        .unwrap_or(false);
-    if !has_usage {
+    if !attributes.has_usage {
         return None;
     }
-    let input = attribute_number(attributes, &["gen_ai.usage.input_tokens"]);
-    let output = attribute_number(attributes, &["gen_ai.usage.output_tokens"]);
-    let trace_id = identity(value, "traceId");
-    let span_id = identity(value, "spanId");
+    let input = otel_attr_number(attributes, &["gen_ai.usage.input_tokens"]);
+    let output = otel_attr_number(attributes, &["gen_ai.usage.output_tokens"]);
+    let trace_id = otel_identity(value, true);
+    let span_id = otel_identity(value, false);
     let (input, output, trace_id, span_id) = match (input, output, trace_id, span_id) {
         (Some(i), Some(o), Some(t), Some(s)) => (i, o, t, s),
         _ => {
@@ -439,15 +1342,15 @@ fn parse_candidate(
             return None;
         }
     };
-    let model = attribute_string(
+    let model = otel_attr_string(
         attributes,
         &["gen_ai.response.model", "gen_ai.request.model"],
     );
-    let name = value.get("name").and_then(as_string).unwrap_or_default();
-    let event_name = attribute_string(attributes, &["event.name"]);
-    let body = value.get("body").and_then(as_string).unwrap_or_default();
-    let span = value.get("type").and_then(Value::as_str) == Some("span") || !name.is_empty();
-    let op_name = attribute_string(attributes, &["gen_ai.operation.name"]);
+    let name = scalar_string(&value.name).unwrap_or_default();
+    let event_name = otel_attr_string(attributes, &["event.name"]);
+    let body = scalar_string(&value.body).unwrap_or_default();
+    let span = scalar_string(&value.kind).as_deref() == Some("span") || !name.is_empty();
+    let op_name = otel_attr_string(attributes, &["gen_ai.operation.name"]);
     let source = if span && (op_name.as_deref() == Some("chat") || name.starts_with("chat ")) {
         0
     } else if !span
@@ -471,7 +1374,7 @@ fn parse_candidate(
         return None;
     }
 
-    let cache_read = attribute_number(
+    let cache_read = otel_attr_number(
         attributes,
         &[
             "gen_ai.usage.cache_read.input_tokens",
@@ -479,7 +1382,7 @@ fn parse_candidate(
         ],
     )
     .unwrap_or(0.0);
-    let cache_write = attribute_number(
+    let cache_write = otel_attr_number(
         attributes,
         &[
             "gen_ai.usage.cache_write.input_tokens",
@@ -489,7 +1392,7 @@ fn parse_candidate(
         ],
     )
     .unwrap_or(0.0);
-    let reasoning = attribute_number(
+    let reasoning = otel_attr_number(
         attributes,
         &[
             "gen_ai.usage.reasoning.output_tokens",
@@ -498,14 +1401,14 @@ fn parse_candidate(
     )
     .unwrap_or(0.0);
 
-    let session = attribute_string(
+    let session = otel_attr_string(
         attributes,
         &["gen_ai.conversation.id", "copilot_chat.session_id"],
     );
     let names_session = session.is_some();
     let session_id = session
         .or_else(|| {
-            attribute_string(
+            otel_attr_string(
                 attributes,
                 &["github.copilot.interaction_id", "gen_ai.response.id"],
             )
@@ -514,7 +1417,7 @@ fn parse_candidate(
 
     let event = UsageEvent {
         harness: "copilot".to_owned(),
-        timestamp: timestamp(value, &file_mtime_iso(file)),
+        timestamp: otel_timestamp(value, fallback_timestamp),
         session_id,
         message_id: format!("{trace_id}:{span_id}"),
         turn: false,
@@ -540,7 +1443,7 @@ fn parse_candidate(
         location,
         source,
         trace_id,
-        response_id: attribute_string(attributes, &["gen_ai.response.id"]),
+        response_id: otel_attr_string(attributes, &["gen_ai.response.id"]),
         inclusive_input: input.max(0.0),
     })
 }

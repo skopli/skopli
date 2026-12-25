@@ -11,5 +11,6 @@ description = "JSON wire types shared by the Skopli language bindings"
 
 [dependencies]
 skopli-core = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 jiff = { workspace = true }

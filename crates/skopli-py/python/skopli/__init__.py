@@ -360,12 +360,15 @@ def read_usage(
     until: str | None = None,
     tz: str | None = None,
     subagents: str | None = None,
+    cache: bool | str | Mapping[str, str] | None = None,
 ) -> ReadUsageResult:
     """Read usage across the selected harnesses.
 
     ``since``/``until`` are date (``YYYY-MM-DD``, UTC midnight) or ISO strings;
     ``tz`` is an IANA timezone for day bucketing (defaults to UTC); ``subagents``
-    is ``"exclude"`` to drop subagent events. Returns ``{events, diagnostics,
+    is ``"exclude"`` to drop subagent events; ``cache`` enables the persistent
+    usage cache (``True`` for the platform directory, or a path/``{"dir": ...}``).
+    Returns ``{events, diagnostics,
     skipped}``.
     """
     opts = _resolve_context(home, env)
@@ -379,6 +382,8 @@ def read_usage(
         opts["tz"] = tz
     if subagents is not None:
         opts["subagents"] = str(subagents)
+    if cache is not None:
+        opts["cache"] = dict(cache) if isinstance(cache, Mapping) else cache
     raw = _call(_skopli.read_usage, json.dumps(opts))
     return ReadUsageResult.from_wire(json.loads(raw))
 

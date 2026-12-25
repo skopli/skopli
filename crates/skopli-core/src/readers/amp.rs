@@ -22,6 +22,10 @@ impl Reader for AmpReader {
         let root = amp_threads_root(ctx.env("AMP_DATA_DIR"), ctx.home());
         read_amp(&root)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        vec![amp_threads_root(ctx.env("AMP_DATA_DIR"), ctx.home())]
+    }
 }
 
 /// Resolve the amp threads root.

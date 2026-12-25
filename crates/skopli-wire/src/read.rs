@@ -17,7 +17,9 @@
 //! pre-fetched catalog JSON to `create_pricing`; nothing here touches the
 //! network.
 
+use serde::Serialize;
 use serde_json::{Value, json};
+use skopli_core::readers::cache::{read_envelope_with_cache, read_with_cache};
 use skopli_core::readers::reader::ReaderContext;
 use skopli_core::readers::shared::ReaderWarning;
 use skopli_core::readers::{registered_reader, registered_readers};
@@ -152,7 +154,7 @@ pub fn read_usage(options: &ReadOptions) -> Value {
         {
             continue;
         }
-        let result = reader.read(&options.ctx);
+        let result = read_with_cache(reader.as_ref(), &options.ctx, options.ctx.usage_cache_dir());
 
         diagnostics.extend(result.warnings.iter().map(|w| warning_json(harness, w)));
         if !result.skipped.is_empty() {
@@ -197,25 +199,56 @@ pub fn read_usage(options: &ReadOptions) -> Value {
     })
 }
 
+#[derive(Serialize)]
+struct HarnessDiagnostic<'a> {
+    harness: &'a str,
+    message: &'a str,
+    severity: &'static str,
+}
+
+#[derive(Serialize)]
+struct HarnessEnvelope<'a> {
+    diagnostics: Vec<HarnessDiagnostic<'a>>,
+    events: &'a [UsageEvent],
+    skipped: &'a [String],
+}
+
 /// Gather ONE harness's raw usage: its events (unfiltered), its warnings as
-/// diagnostics, and its skipped paths, as `{events, diagnostics, skipped}` where
+/// diagnostics, and its skipped paths in an envelope where
 /// `skipped` is a `string[]` (the facade keys it by harness). An unknown harness
 /// yields an all-empty envelope so the facade can route it elsewhere.
-pub fn read_harness(harness: &str, opts: &Value) -> Value {
+pub fn read_harness(harness: &str, opts: &Value) -> String {
+    let empty_events = [];
+    let empty_skipped: [String; 0] = [];
     let Some(reader) = registered_reader(harness) else {
-        return json!({ "events": [], "diagnostics": [], "skipped": [] });
+        return serde_json::to_string(&HarnessEnvelope {
+            events: &empty_events,
+            diagnostics: Vec::new(),
+            skipped: &empty_skipped,
+        })
+        .expect("serialize empty read envelope");
     };
-    let result = reader.read(&crate::parse::context_from_options(opts));
-    let harness = reader.harness_id();
-    let diagnostics: Vec<Value> = result
-        .warnings
-        .iter()
-        .map(|w| warning_json(harness, w))
-        .collect();
-    json!({
-        "events": events_json(&result.events),
-        "diagnostics": diagnostics,
-        "skipped": result.skipped,
+    let ctx = crate::parse::context_from_options(opts);
+    read_envelope_with_cache(reader.as_ref(), &ctx, ctx.usage_cache_dir(), |result| {
+        let harness = reader.harness_id();
+        let diagnostics: Vec<HarnessDiagnostic> = result
+            .warnings
+            .iter()
+            .map(|warning| HarnessDiagnostic {
+                severity: "warning",
+                message: warning
+                    .message
+                    .strip_suffix('\n')
+                    .unwrap_or(&warning.message),
+                harness,
+            })
+            .collect();
+        serde_json::to_string(&HarnessEnvelope {
+            events: &result.events,
+            diagnostics,
+            skipped: &result.skipped,
+        })
+        .expect("serialize read envelope")
     })
 }
 

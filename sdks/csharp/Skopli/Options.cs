@@ -26,7 +26,13 @@ public enum SubagentMode
     Exclude,
 }
 
-/// <summary>Options for <c>ReadUsage</c> - the path seam plus harness/date/tz filters.</summary>
+/// <summary>Configures the opt-in persistent usage cache. No <see cref="Dir"/> uses the platform default.</summary>
+public sealed record UsageCache
+{
+    public string? Dir { get; init; }
+}
+
+/// <summary>Options for <c>ReadUsage</c> - the path seam plus harness/date/tz filters and optional persistent caching.</summary>
 public sealed record ReadUsageOptions : PathOptions
 {
     /// <summary>Restrict to these harness ids; null = detect all.</summary>
@@ -43,6 +49,9 @@ public sealed record ReadUsageOptions : PathOptions
 
     /// <summary>Whether to include or exclude subagent events (default include).</summary>
     public SubagentMode Subagents { get; init; } = SubagentMode.Include;
+
+    /// <summary>Non-null enables the persistent usage cache.</summary>
+    public UsageCache? Cache { get; init; }
 }
 
 /// <summary>

@@ -22,6 +22,10 @@ impl Reader for OpenclawReader {
         let roots = openclaw_roots(ctx.env("OPENCLAW_DIR"), ctx.home());
         read_openclaw(&roots)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        openclaw_roots(ctx.env("OPENCLAW_DIR"), ctx.home())
+    }
 }
 
 /// Resolve openclaw roots. `OPENCLAW_DIR` (comma-split, trimmed, non-empty)
