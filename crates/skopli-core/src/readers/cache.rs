@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use super::reader::{Reader, ReaderContext};
-use super::shared::{map_chunks, ReaderResult, ReaderWarning};
+use super::shared::{ReaderResult, ReaderWarning, map_chunks};
 use crate::types::UsageEvent;
 
 // Bump when any cache artifact layout or fingerprint semantics change.
