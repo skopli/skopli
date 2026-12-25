@@ -174,6 +174,8 @@ The cache is bounded to 256 MiB; retention sweeps evict the oldest-written artif
 File-artifact sweeps are amortized, so enforcement can be briefly delayed under heavy churn.
 Unchanged harnesses reuse their exact serialized read envelope after source file metadata and bounded content samples match.
 When one source file changes, unchanged sibling files can reuse their per-file parser results where the reader is file-independent.
+The first read after a change still pays validation and cache-maintenance cost, so the cache helps most when reads repeat against mostly unchanged trees.
+For small or already inexpensive transcript trees, that maintenance can outweigh incremental reuse; measure the opt-in cache on the target workload.
 Cache corruption, cache I/O failure, or an ordinary source-tree change falls back to a fresh read.
 When Skopli detects that a source changed while it was being read, it returns the fresh read but does not write that unstable snapshot to the cache.
 Validation uses metadata and bounded content samples, so it is not a tamper-proof audit log; a timestamp-preserving rewrite outside the sampled regions can be missed, especially on non-Unix filesystems.

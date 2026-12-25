@@ -198,6 +198,8 @@ When enabled, Skopli persists per-harness read envelopes and per-file parser res
 The platform default is user-private, and cache artifacts are owner-only on Unix.
 Unchanged harnesses reuse the exact serialized envelope after validating source file metadata and bounded content samples.
 When a source file changes, unchanged sibling files can still reuse their parser results in file-independent readers, so active log growth does not force every transcript in those readers to be parsed again.
+The first read after a change still pays validation and cache-maintenance cost, so the cache helps most when reads repeat against mostly unchanged trees.
+For small or already inexpensive transcript trees, that maintenance can outweigh incremental reuse; measure the opt-in cache on the target workload.
 Cache corruption, cache I/O failure, or an ordinary source-tree change falls back to a fresh read.
 When Skopli detects that a source changed while it was being read, it returns the fresh read but does not write that unstable snapshot to the cache.
 Validation is designed for ordinary source-tree changes, not adversarial timestamp-preserving rewrites outside the sampled regions.
