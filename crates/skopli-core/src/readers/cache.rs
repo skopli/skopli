@@ -10,19 +10,20 @@
 //! the size limit.
 
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use serde::ser::{SerializeSeq, SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use super::reader::{Reader, ReaderContext};
-use super::shared::{ReaderResult, ReaderWarning};
+use super::shared::{map_chunks, ReaderResult, ReaderWarning};
 use crate::types::UsageEvent;
 
 // Bump when any cache artifact layout or fingerprint semantics change.
-const CACHE_FORMAT_VERSION: u32 = 6;
+const CACHE_FORMAT_VERSION: u32 = 7;
 // Bump when any cached reader's output semantics change without a package version change.
 const PARSER_GENERATION: u32 = 1;
 const CACHE_DIR_NAME: &str = "usage-v1";
@@ -132,6 +133,93 @@ pub(crate) fn cached_events(events: &[UsageEvent]) -> Vec<CachedUsageEvent> {
 
 pub(crate) fn uncached_events(events: Vec<CachedUsageEvent>) -> Vec<UsageEvent> {
     events.into_iter().map(uncached_event).collect()
+}
+
+struct TokenCountsRef<'a>(&'a crate::types::TokenCounts);
+
+impl Serialize for TokenCountsRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = serializer.serialize_struct("CachedTokenCounts", 6)?;
+        out.serialize_field("input", &self.0.input)?;
+        out.serialize_field("output", &self.0.output)?;
+        out.serialize_field("cache_read", &self.0.cache_read)?;
+        out.serialize_field("cache_write", &self.0.cache_write)?;
+        out.serialize_field("cache_write1h", &self.0.cache_write1h)?;
+        out.serialize_field("reasoning", &self.0.reasoning)?;
+        out.end()
+    }
+}
+
+struct UsageEventRef<'a>(&'a UsageEvent);
+
+impl Serialize for UsageEventRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let event = self.0;
+        let mut out = serializer.serialize_struct("CachedUsageEvent", 12)?;
+        out.serialize_field("harness", &event.harness)?;
+        out.serialize_field("timestamp", &event.timestamp)?;
+        out.serialize_field("session_id", &event.session_id)?;
+        out.serialize_field("message_id", &event.message_id)?;
+        out.serialize_field("turn", &event.turn)?;
+        out.serialize_field("subagent", &event.subagent)?;
+        out.serialize_field("model", &event.model)?;
+        out.serialize_field("tokens", &TokenCountsRef(&event.tokens))?;
+        out.serialize_field("calls", &event.calls)?;
+        out.serialize_field("cost_usd", &event.cost_usd)?;
+        out.serialize_field("workspace", &event.workspace)?;
+        out.serialize_field("title", &event.title)?;
+        out.end()
+    }
+}
+
+struct UsageEventsRef<'a>(&'a [UsageEvent]);
+
+impl Serialize for UsageEventsRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = serializer.serialize_seq(Some(self.0.len()))?;
+        for event in self.0 {
+            out.serialize_element(&UsageEventRef(event))?;
+        }
+        out.end()
+    }
+}
+
+struct StringsRef<'a>(&'a [String]);
+
+impl Serialize for StringsRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = serializer.serialize_seq(Some(self.0.len()))?;
+        for value in self.0 {
+            out.serialize_element(value)?;
+        }
+        out.end()
+    }
+}
+
+struct WarningsRef<'a>(&'a [ReaderWarning]);
+
+impl Serialize for WarningsRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = serializer.serialize_seq(Some(self.0.len()))?;
+        for warning in self.0 {
+            out.serialize_element(&warning.message)?;
+        }
+        out.end()
+    }
+}
+
+struct CachedResultPayloadRef<'a> {
+    result: &'a ReaderResult,
+}
+
+impl Serialize for CachedResultPayloadRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = serializer.serialize_struct("CachedResultPayload", 3)?;
+        out.serialize_field("events", &UsageEventsRef(&self.result.events))?;
+        out.serialize_field("skipped", &StringsRef(&self.result.skipped))?;
+        out.serialize_field("warnings", &WarningsRef(&self.result.warnings))?;
+        out.end()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -266,11 +354,60 @@ fn metadata_entry(path: &Path, kind: u8, metadata: &fs::Metadata) -> Fingerprint
     }
 }
 
+fn metadata_entries(items: &[(PathBuf, u8, fs::Metadata)]) -> Vec<FingerprintEntry> {
+    if items.len() < 8 {
+        return items
+            .iter()
+            .map(|(path, kind, metadata)| metadata_entry(path, *kind, metadata))
+            .collect();
+    }
+    map_chunks(items, |chunk| {
+        chunk
+            .iter()
+            .map(|(path, kind, metadata)| metadata_entry(path, *kind, metadata))
+            .collect::<Vec<_>>()
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+fn exact_file_fingerprint(roots: &[PathBuf]) -> Option<SourceFingerprint> {
+    let mut items = Vec::with_capacity(roots.len());
+    for root in roots {
+        let metadata = fs::metadata(root).ok()?;
+        if !metadata.is_file() && !metadata.file_type().is_symlink() {
+            return None;
+        }
+        items.push((root, metadata));
+    }
+    let entries = if items.len() < 2 {
+        items
+            .iter()
+            .map(|(path, metadata)| metadata_entry(path, 1, metadata))
+            .collect()
+    } else {
+        map_chunks(&items, |chunk| {
+            chunk
+                .iter()
+                .map(|(path, metadata)| metadata_entry(path, 1, metadata))
+                .collect::<Vec<_>>()
+        })
+        .into_iter()
+        .flatten()
+        .collect()
+    };
+    Some(SourceFingerprint { entries })
+}
+
 fn fingerprint_roots(roots: &[PathBuf]) -> SourceFingerprint {
     let mut entries = Vec::new();
     let mut roots = roots.to_vec();
     roots.sort();
     roots.dedup();
+    if let Some(fingerprint) = exact_file_fingerprint(&roots) {
+        return fingerprint;
+    }
     for root in roots {
         let metadata = match fs::metadata(&root) {
             Ok(metadata) => metadata,
@@ -297,12 +434,12 @@ fn fingerprint_roots(roots: &[PathBuf]) -> SourceFingerprint {
         }
         // Match list_files: a symlinked root is traversed, but nested links are
         // fingerprinted as links rather than recursively scanned as inputs.
+        let mut walked = Vec::new();
         for entry in WalkDir::new(&root).sort_by_file_name() {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(_) => continue,
             };
-            let path = entry.path();
             let metadata = match entry.metadata() {
                 Ok(metadata) => metadata,
                 Err(_) => continue,
@@ -314,8 +451,9 @@ fn fingerprint_roots(roots: &[PathBuf]) -> SourceFingerprint {
             } else {
                 3
             };
-            entries.push(metadata_entry(path, kind, &metadata));
+            walked.push((entry.path().to_path_buf(), kind, metadata));
         }
+        entries.extend(metadata_entries(&walked));
     }
     SourceFingerprint { entries }
 }
@@ -421,7 +559,7 @@ fn envelope_file(path: &Path) -> PathBuf {
     path.with_extension("envelope")
 }
 
-fn write_atomic_with(path: &Path, write: impl FnOnce(&mut fs::File) -> bool) -> bool {
+fn write_atomic_with(path: &Path, write: impl FnOnce(&mut dyn Write) -> bool) -> bool {
     let Some(parent) = path.parent() else {
         return false;
     };
@@ -447,15 +585,16 @@ fn write_atomic_with(path: &Path, write: impl FnOnce(&mut fs::File) -> bool) -> 
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let Ok(mut file) = options.open(&tmp) else {
+    let Ok(file) = options.open(&tmp) else {
         return false;
     };
-    if !write(&mut file) {
-        drop(file);
+    let mut writer = BufWriter::new(file);
+    let written = write(&mut writer) && writer.flush().is_ok();
+    drop(writer);
+    if !written {
         let _ = fs::remove_file(&tmp);
         return false;
     }
-    drop(file);
     if fs::rename(&tmp, path).is_err() {
         let _ = fs::remove_file(&tmp);
         return false;
@@ -465,7 +604,7 @@ fn write_atomic_with(path: &Path, write: impl FnOnce(&mut fs::File) -> bool) -> 
 
 #[cfg(test)]
 fn write_bytes_atomic(path: &Path, bytes: &[u8]) {
-    write_atomic_with(path, |file| std::io::Write::write_all(file, bytes).is_ok());
+    write_atomic_with(path, |file| file.write_all(bytes).is_ok());
 }
 
 fn write_serialized_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> bool {
@@ -544,11 +683,12 @@ fn sweep_cache_with_limit(cache_dir: &Path, max_bytes: u64, target_bytes: u64) {
 fn write_cache(
     cache_dir: &Path,
     path: &Path,
-    payload: &CachedHarnessPayload,
+    result: &ReaderResult,
     identity: &str,
     fingerprint: &SourceFingerprint,
 ) {
-    let Ok(payload_bytes) = bincode::serialize(payload) else {
+    let payload = CachedResultPayloadRef { result };
+    let Ok(payload_bytes) = bincode::serialize(&payload) else {
         return;
     };
     let cached = CachedHarnessRef {
@@ -717,11 +857,12 @@ fn write_file_payload_cache(
 fn write_file_cache(
     cache_dir: &Path,
     path: &Path,
-    payload: &CachedFilePayload,
+    result: &ReaderResult,
     identity: &str,
     fingerprint: &SourceFingerprint,
 ) {
-    let Ok(payload_bytes) = bincode::serialize(payload) else {
+    let payload = CachedResultPayloadRef { result };
+    let Ok(payload_bytes) = bincode::serialize(&payload) else {
         return;
     };
     write_file_payload_cache(cache_dir, path, &payload_bytes, identity, fingerprint);
@@ -834,13 +975,7 @@ pub fn read_source_file_with_cache(
     }
     let result = parse();
     if file_fingerprint(path).as_ref() == Some(&fingerprint) {
-        write_file_cache(
-            cache_dir,
-            &cache_path,
-            &cached_reader_result(&result),
-            &identity,
-            &fingerprint,
-        );
+        write_file_cache(cache_dir, &cache_path, &result, &identity, &fingerprint);
     }
     result
 }
@@ -879,21 +1014,7 @@ pub fn read_with_cache(
 
     let result = reader.read_with_cache_roots(ctx, &roots);
     if fingerprint_roots(&roots) == fingerprint {
-        write_cache(
-            cache_dir,
-            &path,
-            &CachedHarnessPayload {
-                events: cached_events(&result.events),
-                skipped: result.skipped.clone(),
-                warnings: result
-                    .warnings
-                    .iter()
-                    .map(|warning| warning.message.clone())
-                    .collect(),
-            },
-            &identity,
-            &fingerprint,
-        );
+        write_cache(cache_dir, &path, &result, &identity, &fingerprint);
     }
     result
 }
