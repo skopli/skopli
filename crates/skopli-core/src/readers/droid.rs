@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::cache::{CachedUsageEvent, cached_event, uncached_event};
 use super::reader::{Reader, ReaderContext};
 use super::shared::{
     MAX_READER_FILE_BYTES, ReaderResult, ReaderWarning, as_string, date_parse_ms, file_mtime_iso,
@@ -27,7 +28,7 @@ impl Reader for DroidReader {
 
     fn read(&self, ctx: &ReaderContext) -> ReaderResult {
         let root = droid_sessions_root(ctx.env("DROID_SESSIONS_DIR"), ctx.home());
-        read_droid(&root)
+        read_droid_cached(&root, ctx.usage_cache_dir())
     }
 
     fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
@@ -1065,6 +1066,75 @@ struct ParsedEntry {
     entry: Entry,
 }
 
+#[derive(Serialize, Deserialize)]
+struct CachedParsedEntry {
+    session_id: String,
+    modified: i64,
+    events: Vec<CachedUsageEvent>,
+    skipped: Vec<String>,
+    warnings: Vec<String>,
+}
+
+fn cached_parsed_entry(parsed: &ParsedEntry) -> CachedParsedEntry {
+    CachedParsedEntry {
+        session_id: parsed.session_id.clone(),
+        modified: parsed.entry.modified,
+        events: parsed.entry.events.iter().map(cached_event).collect(),
+        skipped: parsed.entry.skipped.clone(),
+        warnings: parsed
+            .entry
+            .warnings
+            .iter()
+            .map(|warning| warning.message.clone())
+            .collect(),
+    }
+}
+
+fn uncached_parsed_entry(cached: CachedParsedEntry) -> ParsedEntry {
+    ParsedEntry {
+        session_id: cached.session_id,
+        entry: Entry {
+            events: cached.events.into_iter().map(uncached_event).collect(),
+            modified: cached.modified,
+            skipped: cached.skipped,
+            warnings: cached
+                .warnings
+                .into_iter()
+                .map(|message| ReaderWarning { message })
+                .collect(),
+        },
+    }
+}
+
+fn read_droid_entry_cached(
+    stem: &str,
+    files: &SessionFiles,
+    cache_dir: Option<&Path>,
+) -> Option<ParsedEntry> {
+    let settings = files
+        .settings
+        .clone()
+        .unwrap_or_else(|| format!("{stem}.settings.json"));
+    let jsonl = files
+        .jsonl
+        .clone()
+        .unwrap_or_else(|| format!("{stem}.jsonl"));
+    let paths = vec![PathBuf::from(settings), PathBuf::from(jsonl)];
+    super::cache::read_custom_paths_with_cache(
+        stem,
+        &paths,
+        "droid-entry",
+        cache_dir,
+        || read_droid_entry(stem, files),
+        |parsed| bincode::serialize(&parsed.as_ref().map(cached_parsed_entry)).ok(),
+        |bytes| {
+            bincode::deserialize::<Option<CachedParsedEntry>>(bytes)
+                .ok()
+                .map(|cached| cached.map(uncached_parsed_entry))
+        },
+    )
+}
+
 fn read_droid_entry(stem: &str, files: &SessionFiles) -> Option<ParsedEntry> {
     let mut entry_skipped = Vec::new();
     let mut entry_warnings = Vec::new();
@@ -1260,6 +1330,11 @@ fn read_droid_entry(stem: &str, files: &SessionFiles) -> Option<ParsedEntry> {
 
 /// Read all droid usage events.
 pub fn read_droid(root: &Path) -> ReaderResult {
+    read_droid_cached(root, None)
+}
+
+/// Read all droid usage events, optionally reusing unchanged session entries.
+pub fn read_droid_cached(root: &Path, cache_dir: Option<&Path>) -> ReaderResult {
     let mut by_stem: BTreeMap<String, SessionFiles> = BTreeMap::new();
     for file in list_files(root, |name| {
         name.ends_with(".settings.json") || name.ends_with(".jsonl")
@@ -1275,7 +1350,7 @@ pub fn read_droid(root: &Path) -> ReaderResult {
     let parsed_entries: Vec<ParsedEntry> = map_chunks(&stems, |chunk| {
         chunk
             .iter()
-            .filter_map(|(stem, files)| read_droid_entry(stem, files))
+            .filter_map(|(stem, files)| read_droid_entry_cached(stem, files, cache_dir))
             .collect::<Vec<_>>()
     })
     .into_iter()

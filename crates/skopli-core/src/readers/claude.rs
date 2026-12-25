@@ -27,7 +27,7 @@ impl Reader for ClaudeReader {
     }
 
     fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
-        claude_roots(ctx.env("CLAUDE_CONFIG_DIR"), ctx.home())
+        claude_transcript_files(&claude_roots(ctx.env("CLAUDE_CONFIG_DIR"), ctx.home()))
     }
 }
 
@@ -47,6 +47,21 @@ pub fn claude_roots(config_dir: Option<&str>, home: &Path) -> Vec<PathBuf> {
             .collect();
     }
     vec![home.join(".claude"), home.join(".config").join("claude")]
+}
+
+fn claude_transcript_files(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for root in roots {
+        let projects = root.join("projects");
+        if dir_exists(&projects) {
+            files.extend(
+                list_files(&projects, |name| name.ends_with(".jsonl"))
+                    .into_iter()
+                    .map(PathBuf::from),
+            );
+        }
+    }
+    files
 }
 
 /// The row kind: Claude Code writes it as `type`; CodeBuddy writes

@@ -5,8 +5,8 @@ use serde_json::Value;
 use super::gemini_core::{GEMINI_TOKEN_FIELDS, parse_gemini_tokens};
 use super::reader::{Reader, ReaderContext};
 use super::shared::{
-    MAX_READER_FILE_BYTES, ReaderResult, ReaderWarning, dir_exists, file_mtime_iso, list_files,
-    non_object_methods, read_files_chunked_cached, read_text_file,
+    ByteLines, MAX_READER_FILE_BYTES, ReaderResult, ReaderWarning, dir_exists, file_mtime_iso,
+    list_files, non_object_methods, read_files_chunked_cached, read_text_file,
 };
 use crate::types::{ScalarValue, UsageEvent, ValidatedIgnoredAny, scalar_json, scalar_string};
 
@@ -24,7 +24,7 @@ impl Reader for GeminiReader {
     }
 
     fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
-        vec![gemini_root(ctx.env("GEMINI_DATA_DIR"), ctx.home())]
+        gemini_transcript_files(&gemini_root(ctx.env("GEMINI_DATA_DIR"), ctx.home()))
     }
 }
 
@@ -452,17 +452,21 @@ impl<'a> Collector<'a> {
     }
 }
 
+fn unreadable_jsonl_result(file: &str) -> ReaderResult {
+    ReaderResult {
+        events: Vec::new(),
+        skipped: vec![file.to_owned()],
+        warnings: vec![ReaderWarning {
+            message: format!("skipping unreadable file {file}\n"),
+        }],
+    }
+}
+
 fn read_jsonl_file(file: &str) -> ReaderResult {
     let mut out = ReaderResult::default();
-    let content = match std::fs::read_to_string(file) {
-        Ok(content) => content,
-        Err(_) => {
-            out.warnings.push(ReaderWarning {
-                message: format!("skipping unreadable file {file}\n"),
-            });
-            out.skipped.push(file.to_owned());
-            return out;
-        }
+    let handle = match std::fs::File::open(file) {
+        Ok(handle) => handle,
+        Err(_) => return unreadable_jsonl_result(file),
     };
     let ctx = FileContext {
         file: file.to_owned(),
@@ -473,9 +477,20 @@ fn read_jsonl_file(file: &str) -> ReaderResult {
     let mut line_skipped = Vec::new();
     let mut line_warnings = Vec::new();
     let mut collector = Collector::new(&ctx);
-    for (index, raw) in content.split('\n').enumerate() {
-        let line = raw.trim();
+    let mut lines = ByteLines::new(handle);
+    let mut index = 0_usize;
+    loop {
+        let raw = match lines.next_line() {
+            Ok(Some(raw)) => raw,
+            Ok(None) => break,
+            Err(_) => return unreadable_jsonl_result(file),
+        };
+        let line = match std::str::from_utf8(raw) {
+            Ok(line) => line.trim(),
+            Err(_) => return unreadable_jsonl_result(file),
+        };
         if line.is_empty() {
+            index += 1;
             continue;
         }
         match serde_json::from_str::<GeminiRecordValue>(line) {
@@ -488,6 +503,7 @@ fn read_jsonl_file(file: &str) -> ReaderResult {
                 line_skipped.push(loc);
             }
         }
+        index += 1;
     }
     out.events = collector.events;
     out.skipped.extend(line_skipped);
@@ -550,6 +566,18 @@ fn read_file(file: &str) -> ReaderResult {
     }
 }
 
+fn gemini_transcript_files(root: &Path) -> Vec<PathBuf> {
+    let tmp = root.join("tmp");
+    let chats_marker = format!("{MAIN_SEPARATOR}chats{MAIN_SEPARATOR}");
+    list_files(&tmp, |name| {
+        name.ends_with(".json") || name.ends_with(".jsonl")
+    })
+    .into_iter()
+    .filter(|file| file.contains(&chats_marker))
+    .map(PathBuf::from)
+    .collect()
+}
+
 /// Read all gemini usage events from the given root.
 pub fn read_gemini(root: &Path) -> ReaderResult {
     read_gemini_cached(root, None)
@@ -560,13 +588,10 @@ pub fn read_gemini_cached(root: &Path, cache_dir: Option<&Path>) -> ReaderResult
     if !dir_exists(&tmp) {
         return ReaderResult::default();
     }
-    let chats_marker = format!("{MAIN_SEPARATOR}chats{MAIN_SEPARATOR}");
-    let files: Vec<String> = list_files(&tmp, |name| {
-        name.ends_with(".json") || name.ends_with(".jsonl")
-    })
-    .into_iter()
-    .filter(|file| file.contains(&chats_marker))
-    .collect();
+    let files: Vec<String> = gemini_transcript_files(root)
+        .into_iter()
+        .map(|file| file.to_string_lossy().into_owned())
+        .collect();
     read_files_chunked_cached(&files, "gemini", cache_dir, |file, skipped, warnings| {
         let result = read_file(file);
         skipped.extend(result.skipped);

@@ -1,8 +1,10 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::cache::{CachedFilePayload, cached_reader_result, uncached_reader_result};
 use super::reader::{Reader, ReaderContext};
 use super::shared::{
     ByteLines, ReaderResult, ReaderWarning, as_number, as_string, basename, dir_exists,
@@ -20,11 +22,14 @@ impl Reader for CodexReader {
 
     fn read(&self, ctx: &ReaderContext) -> ReaderResult {
         let root = codex_root(ctx.env("CODEX_HOME"), ctx.home());
-        read_codex(&root)
+        read_codex_cached(&root, ctx.usage_cache_dir())
     }
 
     fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
-        vec![codex_root(ctx.env("CODEX_HOME"), ctx.home())]
+        codex_session_files(&codex_root(ctx.env("CODEX_HOME"), ctx.home()))
+            .into_iter()
+            .map(PathBuf::from)
+            .collect()
     }
 }
 
@@ -40,7 +45,7 @@ pub fn codex_root(config_home: Option<&str>, home: &Path) -> PathBuf {
 
 /// Internal cumulative token snapshot in raw (pre-split) form. Values stay
 /// signed f64 so intermediate deltas can be negative before clamping.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct RawCounts {
     input: f64,
     output: f64,
@@ -423,6 +428,7 @@ fn snapshot_json(t: &RawCounts) -> String {
     )
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct FilePending {
     replay_key: String,
     timestamp: String,
@@ -440,6 +446,56 @@ struct CodexFileParse {
     pre_context_keys: Vec<String>,
     pending: Vec<FilePending>,
     file_replay_keys: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedCodexFileParse {
+    part: CachedFilePayload,
+    readable: bool,
+    session_id: String,
+    model: Option<String>,
+    pre_context_keys: Vec<String>,
+    pending: Vec<FilePending>,
+    file_replay_keys: Vec<String>,
+}
+
+fn cached_file_parse(parsed: &CodexFileParse) -> CachedCodexFileParse {
+    CachedCodexFileParse {
+        part: cached_reader_result(&parsed.part),
+        readable: parsed.readable,
+        session_id: parsed.session_id.clone(),
+        model: parsed.model.clone(),
+        pre_context_keys: parsed.pre_context_keys.clone(),
+        pending: parsed.pending.clone(),
+        file_replay_keys: parsed.file_replay_keys.clone(),
+    }
+}
+
+fn uncached_file_parse(cached: CachedCodexFileParse) -> CodexFileParse {
+    CodexFileParse {
+        part: uncached_reader_result(cached.part),
+        readable: cached.readable,
+        session_id: cached.session_id,
+        model: cached.model,
+        pre_context_keys: cached.pre_context_keys,
+        pending: cached.pending,
+        file_replay_keys: cached.file_replay_keys,
+    }
+}
+
+fn parse_session_file_cached(file: &str, cache_dir: Option<&Path>) -> CodexFileParse {
+    super::cache::read_custom_file_with_cache(
+        file,
+        "codex-session",
+        cache_dir,
+        || parse_session_file(file),
+        |parsed| bincode::serialize(&cached_file_parse(parsed)).ok(),
+        |bytes| {
+            bincode::deserialize::<CachedCodexFileParse>(bytes)
+                .ok()
+                .map(uncached_file_parse)
+        },
+    )
 }
 
 /// Parse one rollout file independently of replay state. Replay keys from
@@ -694,8 +750,7 @@ fn merge_session_file(
     }
 }
 
-/// Read all codex usage events from the given root.
-pub fn read_codex(root: &Path) -> ReaderResult {
+fn codex_session_files(root: &Path) -> Vec<String> {
     let mut files = Vec::new();
     for sub in ["sessions", "archived_sessions"] {
         let dir = root.join(sub);
@@ -705,10 +760,21 @@ pub fn read_codex(root: &Path) -> ReaderResult {
             }));
         }
     }
+    files
+}
+
+/// Read all codex usage events from the given root.
+pub fn read_codex(root: &Path) -> ReaderResult {
+    read_codex_cached(root, None)
+}
+
+/// Read all codex usage events, optionally reusing unchanged rollout files.
+pub fn read_codex_cached(root: &Path, cache_dir: Option<&Path>) -> ReaderResult {
+    let files = codex_session_files(root);
     let chunks = map_chunks(&files, |chunk| {
         chunk
             .iter()
-            .map(|file| parse_session_file(file))
+            .map(|file| parse_session_file_cached(file, cache_dir))
             .collect::<Vec<_>>()
     });
     let mut events: Vec<UsageEvent> = Vec::new();

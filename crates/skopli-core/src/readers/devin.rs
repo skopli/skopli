@@ -5,8 +5,8 @@ use serde_json::Value;
 
 use super::reader::{Reader, ReaderContext};
 use super::shared::{
-    ReaderResult, ReaderWarning, basename, list_files, non_object_methods, parse_timestamp_to_iso,
-    read_chunked,
+    ByteLines, ReaderResult, ReaderWarning, basename, list_files, non_object_methods,
+    parse_timestamp_to_iso, read_files_chunked_cached,
 };
 use super::sqlite_store::open_readonly;
 use crate::types::{
@@ -29,7 +29,7 @@ impl Reader for DevinReader {
     fn read(&self, ctx: &ReaderContext) -> ReaderResult {
         let db_path = devin_db_path(ctx.env("DEVIN_DATA_DIR"), ctx.home());
         let desktop_root = devin_desktop_root(ctx.env("DEVIN_DESKTOP_DIR"), ctx.home());
-        read_devin(&db_path, &desktop_root)
+        read_devin_cached(&db_path, &desktop_root, ctx.usage_cache_dir())
     }
 
     fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
@@ -773,8 +773,8 @@ fn read_desktop_file(
     skipped: &mut Vec<String>,
     warnings: &mut Vec<ReaderWarning>,
 ) -> Vec<UsageEvent> {
-    let content = match std::fs::read_to_string(file) {
-        Ok(content) => content,
+    let handle = match std::fs::File::open(file) {
+        Ok(handle) => handle,
         Err(_) => {
             warnings.push(ReaderWarning {
                 message: format!("skipping unreadable file {file}\n"),
@@ -784,22 +784,52 @@ fn read_desktop_file(
         }
     };
     let mut lines = Vec::new();
-    for (index, raw) in content.split('\n').enumerate() {
-        let line = raw.trim();
+    let mut line_skipped = Vec::new();
+    let mut line_warnings = Vec::new();
+    let mut reader = ByteLines::new(handle);
+    let mut index = 0_usize;
+    let mut unreadable = false;
+    loop {
+        let raw = match reader.next_line() {
+            Ok(Some(raw)) => raw,
+            Ok(None) => break,
+            Err(_) => {
+                unreadable = true;
+                break;
+            }
+        };
+        let line = match std::str::from_utf8(raw) {
+            Ok(line) => line.trim(),
+            Err(_) => {
+                unreadable = true;
+                break;
+            }
+        };
         if line.is_empty() {
+            index += 1;
             continue;
         }
         match serde_json::from_str::<DevinDesktopLineValue>(line) {
             Ok(value) => lines.push((index, value)),
             Err(_) => {
                 let loc = format!("{file}:{}", index + 1);
-                warnings.push(ReaderWarning {
+                line_warnings.push(ReaderWarning {
                     message: format!("skipping malformed line {loc}\n"),
                 });
-                skipped.push(loc);
+                line_skipped.push(loc);
             }
         }
+        index += 1;
     }
+    if unreadable {
+        warnings.push(ReaderWarning {
+            message: format!("skipping unreadable file {file}\n"),
+        });
+        skipped.push(file.to_owned());
+        return Vec::new();
+    }
+    warnings.extend(line_warnings);
+    skipped.extend(line_skipped);
 
     let stem = ndjson_stem(file);
     // resolve the file's final title before emitting any event
@@ -992,16 +1022,49 @@ fn read_desktop_file(
 }
 
 /// Read the Desktop ACP `.ndjson` store.
+fn title_map_digest(title_to_session: &HashMap<String, Option<String>>) -> String {
+    use sha2::Digest;
+
+    let mut entries: Vec<_> = title_to_session.iter().collect();
+    entries.sort_by(|left, right| left.0.cmp(right.0));
+    let mut hasher = sha2::Sha256::new();
+    for (title, session) in entries {
+        hasher.update((title.len() as u64).to_le_bytes());
+        hasher.update(title.as_bytes());
+        match session {
+            Some(session) => {
+                hasher.update([1]);
+                hasher.update((session.len() as u64).to_le_bytes());
+                hasher.update(session.as_bytes());
+            }
+            None => hasher.update([0]),
+        }
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        out.push_str(format!("{byte:02x}").as_str());
+    }
+    out
+}
+
 fn read_desktop(
     root: &Path,
     title_to_session: &HashMap<String, Option<String>>,
+    cache_dir: Option<&Path>,
     skipped: &mut Vec<String>,
     warnings: &mut Vec<ReaderWarning>,
 ) -> Vec<UsageEvent> {
     let files = list_files(root, |name| name.ends_with(".ndjson"));
-    let result = read_chunked(&files, |file, part_skipped, part_warnings| {
-        read_desktop_file(file, title_to_session, part_skipped, part_warnings)
-    });
+    let namespace = format!("devin-desktop:{}", title_map_digest(title_to_session));
+    let result = read_files_chunked_cached(
+        &files,
+        &namespace,
+        cache_dir,
+        |file, part_skipped, part_warnings| {
+            read_desktop_file(file, title_to_session, part_skipped, part_warnings)
+        },
+    );
     skipped.extend(result.skipped);
     warnings.extend(result.warnings);
     result.events
@@ -1009,6 +1072,15 @@ fn read_desktop(
 
 /// Read all devin usage events.
 pub fn read_devin(db_path: &Path, desktop_root: &Path) -> ReaderResult {
+    read_devin_cached(db_path, desktop_root, None)
+}
+
+/// Read all devin usage events, optionally reusing unchanged Desktop files.
+pub fn read_devin_cached(
+    db_path: &Path,
+    desktop_root: &Path,
+    cache_dir: Option<&Path>,
+) -> ReaderResult {
     let mut events: Vec<UsageEvent> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     let mut warnings: Vec<ReaderWarning> = Vec::new();
@@ -1024,7 +1096,13 @@ pub fn read_devin(db_path: &Path, desktop_root: &Path) -> ReaderResult {
             events.push(event);
         }
     }
-    for event in read_desktop(desktop_root, &title_to_session, &mut skipped, &mut warnings) {
+    for event in read_desktop(
+        desktop_root,
+        &title_to_session,
+        cache_dir,
+        &mut skipped,
+        &mut warnings,
+    ) {
         // the CLI db is authoritative; drop Desktop usage for a covered session
         if seen_sessions.contains(&event.session_id) {
             continue;

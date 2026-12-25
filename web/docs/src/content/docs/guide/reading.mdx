@@ -170,6 +170,7 @@ ag_buf_free(out);
 `cache` is off by default.
 Pass `true` for the user-private platform cache directory, or pass a directory explicitly (`{ dir: "/custom/cache" }` in TypeScript and JSON-shaped facades).
 Cache artifacts are owner-only on Unix.
+The cache is bounded to 256 MiB; when a write exceeds that bound, the oldest-written artifacts are evicted.
 Unchanged harnesses reuse their exact serialized read envelope after source file metadata and bounded content samples match.
 When one source file changes, unchanged sibling files can reuse their per-file parser results where the reader is file-independent.
 Cache corruption, cache I/O failure, or an ordinary source-tree change falls back to a fresh read.

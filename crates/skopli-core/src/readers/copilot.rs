@@ -1,10 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
+use super::cache::{CachedUsageEvent, cached_event, uncached_event};
 use super::reader::{Reader, ReaderContext};
 use super::shared::{
-    ReaderResult, ReaderWarning, date_parse_ms, dir_exists, file_mtime_iso, list_files, map_chunks,
-    non_object_methods, parent_dir_name, read_files_chunked_cached,
+    ByteLines, ReaderResult, ReaderWarning, date_parse_ms, dir_exists, file_mtime_iso, list_files,
+    map_chunks, non_object_methods, parent_dir_name, read_files_chunked_cached,
 };
 use crate::time::to_iso_string;
 use crate::types::{
@@ -38,6 +41,7 @@ impl Reader for CopilotReader {
         let otel = read_otel(
             &copilot_otel_root(ctx.env("COPILOT_OTEL_FILE_EXPORTER_PATH"), ctx.home()),
             (!owned.is_empty()).then_some(&owned),
+            ctx.usage_cache_dir(),
         );
         result.events.extend(otel.events);
         result.skipped.extend(otel.skipped);
@@ -57,39 +61,53 @@ pub fn copilot_session_state_root(home: &Path) -> PathBuf {
     home.join(".copilot").join("session-state")
 }
 
+fn unreadable_file_result(file: &str) -> ReaderResult {
+    ReaderResult {
+        events: Vec::new(),
+        skipped: vec![file.to_owned()],
+        warnings: vec![ReaderWarning {
+            message: format!("skipping unreadable file {file}\n"),
+        }],
+    }
+}
+
 fn read_session_state_file(file: &str) -> ReaderResult {
     let mut result = ReaderResult::default();
-    let content = match std::fs::read_to_string(file) {
-        Ok(content) => content,
-        Err(_) => {
-            result.warnings.push(ReaderWarning {
-                message: format!("skipping unreadable file {file}\n"),
-            });
-            result.skipped.push(file.to_owned());
-            return result;
-        }
+    let handle = match std::fs::File::open(file) {
+        Ok(handle) => handle,
+        Err(_) => return unreadable_file_result(file),
     };
-    let mut lines = Vec::new();
-    for (index, raw) in content.split('\n').enumerate() {
-        let line = raw.trim();
+    let mut lines = ByteLines::new(handle);
+    let mut session = SessionHeader::default();
+    let mut index = 0_usize;
+    loop {
+        let raw = match lines.next_line() {
+            Ok(Some(raw)) => raw,
+            Ok(None) => break,
+            Err(_) => return unreadable_file_result(file),
+        };
+        let line = match std::str::from_utf8(raw) {
+            Ok(line) => line.trim(),
+            Err(_) => return unreadable_file_result(file),
+        };
         if line.is_empty() {
+            index += 1;
             continue;
         }
-        match serde_json::from_str::<CopilotLineValue>(line) {
-            Ok(value) => lines.push((index, value)),
+        let line = match serde_json::from_str::<CopilotLineValue>(line) {
+            Ok(value) => value,
             Err(_) => {
                 let loc = format!("{file}:{}", index + 1);
                 result.warnings.push(ReaderWarning {
                     message: format!("skipping malformed line {loc}\n"),
                 });
                 result.skipped.push(loc);
+                index += 1;
+                continue;
             }
-        }
-    }
-
-    let mut session = SessionHeader::default();
-    for (index, line) in lines {
+        };
         let CopilotLineValue::Object(line) = line else {
+            index += 1;
             continue;
         };
         match scalar_string(&line.kind).as_deref() {
@@ -115,6 +133,7 @@ fn read_session_state_file(file: &str) -> ReaderResult {
             }
             _ => {}
         }
+        index += 1;
     }
     result
 }
@@ -900,6 +919,44 @@ struct Candidate {
     inclusive_input: f64,
 }
 
+#[derive(Serialize, Deserialize)]
+struct CachedCandidate {
+    event: CachedUsageEvent,
+    model: Option<String>,
+    names_session: bool,
+    location: String,
+    source: i32,
+    trace_id: String,
+    response_id: Option<String>,
+    inclusive_input: f64,
+}
+
+fn cached_candidate(candidate: &Candidate) -> CachedCandidate {
+    CachedCandidate {
+        event: cached_event(&candidate.event),
+        model: candidate.model.clone(),
+        names_session: candidate.names_session,
+        location: candidate.location.clone(),
+        source: candidate.source,
+        trace_id: candidate.trace_id.clone(),
+        response_id: candidate.response_id.clone(),
+        inclusive_input: candidate.inclusive_input,
+    }
+}
+
+fn uncached_candidate(candidate: CachedCandidate) -> Candidate {
+    Candidate {
+        event: uncached_event(candidate.event),
+        model: candidate.model,
+        names_session: candidate.names_session,
+        location: candidate.location,
+        source: candidate.source,
+        trace_id: candidate.trace_id,
+        response_id: candidate.response_id,
+        inclusive_input: candidate.inclusive_input,
+    }
+}
+
 fn malformed(location: &str, skipped: &mut Vec<String>, warnings: &mut Vec<ReaderWarning>) {
     skipped.push(location.to_owned());
     warnings.push(ReaderWarning {
@@ -915,43 +972,86 @@ struct OtelFileScan {
     candidate_warnings: Vec<ReaderWarning>,
 }
 
-fn scan_otel_file(file: &str, parallel_lines: bool) -> OtelFileScan {
-    let mut scan = OtelFileScan {
+#[derive(Serialize, Deserialize)]
+struct CachedOtelFileScan {
+    candidates: Vec<CachedCandidate>,
+    line_skipped: Vec<String>,
+    line_warnings: Vec<String>,
+    candidate_skipped: Vec<String>,
+    candidate_warnings: Vec<String>,
+}
+
+fn cached_otel_scan(scan: &OtelFileScan) -> CachedOtelFileScan {
+    CachedOtelFileScan {
+        candidates: scan.candidates.iter().map(cached_candidate).collect(),
+        line_skipped: scan.line_skipped.clone(),
+        line_warnings: scan
+            .line_warnings
+            .iter()
+            .map(|warning| warning.message.clone())
+            .collect(),
+        candidate_skipped: scan.candidate_skipped.clone(),
+        candidate_warnings: scan
+            .candidate_warnings
+            .iter()
+            .map(|warning| warning.message.clone())
+            .collect(),
+    }
+}
+
+fn uncached_otel_scan(scan: CachedOtelFileScan) -> OtelFileScan {
+    OtelFileScan {
+        candidates: scan
+            .candidates
+            .into_iter()
+            .map(uncached_candidate)
+            .collect(),
+        line_skipped: scan.line_skipped,
+        line_warnings: scan
+            .line_warnings
+            .into_iter()
+            .map(|message| ReaderWarning { message })
+            .collect(),
+        candidate_skipped: scan.candidate_skipped,
+        candidate_warnings: scan
+            .candidate_warnings
+            .into_iter()
+            .map(|message| ReaderWarning { message })
+            .collect(),
+    }
+}
+
+fn unreadable_otel_scan(file: &str) -> OtelFileScan {
+    OtelFileScan {
         candidates: Vec::new(),
-        line_skipped: Vec::new(),
-        line_warnings: Vec::new(),
+        line_skipped: vec![file.to_owned()],
+        line_warnings: vec![ReaderWarning {
+            message: format!("skipping unreadable file {file}\n"),
+        }],
         candidate_skipped: Vec::new(),
         candidate_warnings: Vec::new(),
+    }
+}
+
+fn process_otel_batch(
+    file: &str,
+    fallback: &str,
+    parallel_lines: bool,
+    batch: &[(usize, String)],
+    scan: &mut OtelFileScan,
+) {
+    let parse_line = |(index, line): &(usize, String)| {
+        (*index, serde_json::from_str::<OtelLineValue>(line).ok())
     };
-    let content = match std::fs::read_to_string(file) {
-        Ok(content) => content,
-        Err(_) => {
-            scan.line_warnings.push(ReaderWarning {
-                message: format!("skipping unreadable file {file}\n"),
-            });
-            scan.line_skipped.push(file.to_owned());
-            return scan;
-        }
-    };
-    let lines: Vec<(usize, &str)> = content
-        .split('\n')
-        .enumerate()
-        .filter_map(|(index, raw)| {
-            let line = raw.trim();
-            (!line.is_empty()).then_some((index, line))
-        })
-        .collect();
-    let parse_line =
-        |(index, line): &(usize, &str)| (*index, serde_json::from_str::<OtelLineValue>(line).ok());
     let parsed: Vec<(usize, Option<OtelLineValue>)> = if parallel_lines {
-        map_chunks(&lines, |chunk| {
+        map_chunks(batch, |chunk| {
             chunk.iter().map(parse_line).collect::<Vec<_>>()
         })
         .into_iter()
         .flatten()
         .collect()
     } else {
-        lines.iter().map(parse_line).collect()
+        batch.iter().map(parse_line).collect()
     };
     for (index, value) in &parsed {
         if value.is_none() {
@@ -962,7 +1062,6 @@ fn scan_otel_file(file: &str, parallel_lines: bool) -> OtelFileScan {
             scan.line_skipped.push(loc);
         }
     }
-    let fallback = file_mtime_iso(file);
     for (index, value) in parsed.into_iter() {
         let Some(value) = value else {
             continue;
@@ -971,25 +1070,110 @@ fn scan_otel_file(file: &str, parallel_lines: bool) -> OtelFileScan {
             index,
             &value,
             file,
-            &fallback,
+            fallback,
             &mut scan.candidate_skipped,
             &mut scan.candidate_warnings,
         ) {
             scan.candidates.push(candidate);
         }
     }
+}
+
+fn scan_otel_file_uncached(file: &str, parallel_lines: bool) -> OtelFileScan {
+    const BATCH_BYTES: usize = 1024 * 1024;
+    const BATCH_LINES: usize = 2048;
+
+    let mut scan = OtelFileScan {
+        candidates: Vec::new(),
+        line_skipped: Vec::new(),
+        line_warnings: Vec::new(),
+        candidate_skipped: Vec::new(),
+        candidate_warnings: Vec::new(),
+    };
+    let handle = match std::fs::File::open(file) {
+        Ok(handle) => handle,
+        Err(_) => return unreadable_otel_scan(file),
+    };
+    let fallback = file_mtime_iso(file);
+    let mut lines = ByteLines::new(handle);
+    let mut batch: Vec<(usize, String)> = Vec::new();
+    let mut batch_bytes = 0_usize;
+    let mut index = 0_usize;
+    loop {
+        let raw = match lines.next_line() {
+            Ok(Some(raw)) => raw,
+            Ok(None) => break,
+            Err(_) => return unreadable_otel_scan(file),
+        };
+        let line = match std::str::from_utf8(raw) {
+            Ok(line) => line.trim(),
+            Err(_) => return unreadable_otel_scan(file),
+        };
+        if !line.is_empty() {
+            if parallel_lines {
+                batch_bytes += line.len() + 1;
+                batch.push((index, line.to_owned()));
+            } else {
+                match serde_json::from_str::<OtelLineValue>(line) {
+                    Ok(value) => {
+                        if let Some(candidate) = parse_candidate_select(
+                            index,
+                            &value,
+                            file,
+                            &fallback,
+                            &mut scan.candidate_skipped,
+                            &mut scan.candidate_warnings,
+                        ) {
+                            scan.candidates.push(candidate);
+                        }
+                    }
+                    Err(_) => {
+                        let loc = format!("{file}:{}", index + 1);
+                        scan.line_warnings.push(ReaderWarning {
+                            message: format!("skipping malformed line {loc}\n"),
+                        });
+                        scan.line_skipped.push(loc);
+                    }
+                }
+            }
+        }
+        index += 1;
+        if batch_bytes >= BATCH_BYTES || batch.len() >= BATCH_LINES {
+            process_otel_batch(file, &fallback, parallel_lines, &batch, &mut scan);
+            batch.clear();
+            batch_bytes = 0;
+        }
+    }
+    if !batch.is_empty() {
+        process_otel_batch(file, &fallback, parallel_lines, &batch, &mut scan);
+    }
     scan
+}
+
+fn scan_otel_file(file: &str, parallel_lines: bool, cache_dir: Option<&Path>) -> OtelFileScan {
+    super::cache::read_custom_file_with_cache(
+        file,
+        "copilot-otel",
+        cache_dir,
+        || scan_otel_file_uncached(file, parallel_lines),
+        |scan| bincode::serialize(&cached_otel_scan(scan)).ok(),
+        |bytes| {
+            bincode::deserialize::<CachedOtelFileScan>(bytes)
+                .ok()
+                .map(uncached_otel_scan)
+        },
+    )
 }
 
 /// Read all copilot usage events from the given root.
 pub fn read_copilot_otel(root: &Path) -> ReaderResult {
-    read_otel(root, None)
+    read_otel(root, None, None)
 }
 
 /// Read the OTel usage events under `root`. `owned` is the set of sessions the
 /// session state records when it records any: their events are already
 /// counted, and an event naming no session is dropped with a diagnostic.
-fn read_otel(root: &Path, owned: Option<&HashSet<&str>>) -> ReaderResult {
+fn read_otel(root: &Path, owned: Option<&HashSet<&str>>, cache_dir: Option<&Path>) -> ReaderResult {
     let mut skipped: Vec<String> = Vec::new();
     let mut warnings: Vec<ReaderWarning> = Vec::new();
 
@@ -1007,7 +1191,7 @@ fn read_otel(root: &Path, owned: Option<&HashSet<&str>>) -> ReaderResult {
     let scans: Vec<OtelFileScan> = map_chunks(&files, |chunk| {
         chunk
             .iter()
-            .map(|file| scan_otel_file(file, parallel_lines))
+            .map(|file| scan_otel_file(file, parallel_lines, cache_dir))
             .collect::<Vec<_>>()
     })
     .into_iter()
