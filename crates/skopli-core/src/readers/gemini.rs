@@ -470,6 +470,7 @@ fn read_jsonl_file(file: &str) -> ReaderResult {
         fallback_model: None,
         fallback_timestamp: file_mtime_iso(file),
     };
+    let mut messages = Vec::new();
     let mut collector = Collector::new(&ctx);
     for (index, raw) in content.split('\n').enumerate() {
         let line = raw.trim();
@@ -477,7 +478,7 @@ fn read_jsonl_file(file: &str) -> ReaderResult {
             continue;
         }
         match serde_json::from_str::<GeminiRecordValue>(line) {
-            Ok(value) => collector.push(index, &value),
+            Ok(value) => messages.push((index, value)),
             Err(_) => {
                 let loc = format!("{file}:{}", index + 1);
                 collector.warnings.push(ReaderWarning {
@@ -486,6 +487,9 @@ fn read_jsonl_file(file: &str) -> ReaderResult {
                 collector.skipped.push(loc);
             }
         }
+    }
+    for (index, value) in &messages {
+        collector.push(*index, value);
     }
     out.events = collector.events;
     out.skipped.extend(collector.skipped);
@@ -569,4 +573,27 @@ pub fn read_gemini_cached(root: &Path, cache_dir: Option<&Path>) -> ReaderResult
         warnings.extend(result.warnings);
         result.events
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::readers::shared::scratch_dir;
+
+    #[test]
+    fn jsonl_line_diagnostics_precede_record_diagnostics() {
+        let scratch = scratch_dir("gemini-jsonl-diagnostic-order");
+        let file = scratch.join("session.jsonl");
+        std::fs::write(&file, "{\"type\":\"gemini\",\"model\":\"m\"}\n{\n").unwrap();
+        let result = read_jsonl_file(file.to_str().unwrap());
+        assert_eq!(result.warnings.len(), 2);
+        assert!(result.warnings[0].message.contains("malformed line"));
+        assert!(
+            result.warnings[1]
+                .message
+                .contains("malformed gemini record")
+        );
+        assert!(result.skipped[0].ends_with(":2"));
+        assert!(result.skipped[1].ends_with(":1"));
+    }
 }
