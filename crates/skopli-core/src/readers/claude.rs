@@ -26,6 +26,14 @@ impl Reader for ClaudeReader {
         read_claude_transcripts_cached(&roots, "claude", ctx.usage_cache_dir())
     }
 
+    fn read_with_cache_roots(&self, ctx: &ReaderContext, roots: &[PathBuf]) -> ReaderResult {
+        let files: Vec<String> = roots
+            .iter()
+            .map(|file| file.to_string_lossy().into_owned())
+            .collect();
+        read_claude_files_cached(&files, "claude", ctx.usage_cache_dir())
+    }
+
     fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
         claude_transcript_files(&claude_roots(ctx.env("CLAUDE_CONFIG_DIR"), ctx.home()))
     }
@@ -718,8 +726,8 @@ pub fn read_claude_transcripts(roots: &[PathBuf], harness: &str) -> ReaderResult
     read_claude_transcripts_cached(roots, harness, None)
 }
 
-pub fn read_claude_transcripts_cached(
-    roots: &[PathBuf],
+fn read_claude_files_cached(
+    files: &[String],
     harness: &str,
     cache_dir: Option<&Path>,
 ) -> ReaderResult {
@@ -728,36 +736,29 @@ pub fn read_claude_transcripts_cached(
     let mut warnings: Vec<ReaderWarning> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    for root in roots {
-        let projects = root.join("projects");
-        if !dir_exists(&projects) {
-            continue;
+    let parts = map_chunks(files, |chunk| {
+        let mut part = ReaderResult::default();
+        for file in chunk {
+            let file_part =
+                super::cache::read_source_file_with_cache(file, harness, cache_dir, || {
+                    read_claude_file(file, harness)
+                });
+            part.events.extend(file_part.events);
+            part.skipped.extend(file_part.skipped);
+            part.warnings.extend(file_part.warnings);
         }
-        let files = list_files(&projects, |name| name.ends_with(".jsonl"));
-        let parts = map_chunks(&files, |chunk| {
-            let mut part = ReaderResult::default();
-            for file in chunk {
-                let file_part =
-                    super::cache::read_source_file_with_cache(file, harness, cache_dir, || {
-                        read_claude_file(file, harness)
-                    });
-                part.events.extend(file_part.events);
-                part.skipped.extend(file_part.skipped);
-                part.warnings.extend(file_part.warnings);
-            }
-            part
-        });
-        for part in parts {
-            skipped.extend(part.skipped);
-            warnings.extend(part.warnings);
-            for event in part.events {
-                // global (per-harness) dedup: `claude --resume` copies history
-                // into new session files, so the same message id across
-                // sessions is a replay. Chunks are contiguous and merged in
-                // sorted file order, so first-occurrence ordering is unchanged.
-                if seen.insert(event.message_id.clone()) {
-                    events.push(event);
-                }
+        part
+    });
+    for part in parts {
+        skipped.extend(part.skipped);
+        warnings.extend(part.warnings);
+        for event in part.events {
+            // global (per-harness) dedup: `claude --resume` copies history
+            // into new session files, so the same message id across
+            // sessions is a replay. Chunks are contiguous and merged in
+            // sorted file order, so first-occurrence ordering is unchanged.
+            if seen.insert(event.message_id.clone()) {
+                events.push(event);
             }
         }
     }
@@ -768,11 +769,25 @@ pub fn read_claude_transcripts_cached(
     }
 }
 
+pub fn read_claude_transcripts_cached(
+    roots: &[PathBuf],
+    harness: &str,
+    cache_dir: Option<&Path>,
+) -> ReaderResult {
+    let files: Vec<String> = claude_transcript_files(roots)
+        .into_iter()
+        .map(|file| file.to_string_lossy().into_owned())
+        .collect();
+    read_claude_files_cached(&files, harness, cache_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{LineRole, parse_line};
+    use super::{ClaudeReader, LineRole, claude_transcript_files, parse_line};
+    use crate::readers::reader::{Reader, ReaderContext};
+    use crate::readers::shared::scratch_dir;
 
     fn assistant_with_usage(usage: Value) -> super::ParseOutcome {
         let line = json!({
@@ -800,6 +815,25 @@ mod tests {
             "cache_creation_input_tokens": 3,
             "output_tokens_details": details,
         })
+    }
+
+    #[test]
+    fn cache_snapshot_does_not_pick_up_later_files() {
+        let scratch = scratch_dir("claude-cache-snapshot");
+        let root = scratch.join(".claude");
+        let projects = root.join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let first = projects.join("first.jsonl");
+        std::fs::write(&first, "not-json\n").unwrap();
+        let roots = claude_transcript_files(&[root]);
+        let second = projects.join("second.jsonl");
+        std::fs::write(&second, "not-json\n").unwrap();
+
+        let reader = ClaudeReader;
+        let ctx = ReaderContext::new(&*scratch);
+        let result = reader.read_with_cache_roots(&ctx, &roots);
+        assert_eq!(result.skipped.len(), 1);
+        assert!(result.skipped[0].contains("first.jsonl"));
     }
 
     #[test]

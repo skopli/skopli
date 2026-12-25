@@ -747,7 +747,9 @@ pub(crate) fn read_custom_paths_with_cache<T>(
         return value;
     }
     let result = parse();
-    if let Some(payload) = encode(&result) {
+    if fingerprint_roots(paths) == fingerprint
+        && let Some(payload) = encode(&result)
+    {
         write_file_payload_cache(&cache_path, &payload, &identity, &fingerprint);
     }
     result
@@ -797,12 +799,14 @@ pub fn read_source_file_with_cache(
         return uncached_reader_result(cached);
     }
     let result = parse();
-    write_file_cache(
-        &cache_path,
-        &cached_reader_result(&result),
-        &identity,
-        &fingerprint,
-    );
+    if file_fingerprint(path).as_ref() == Some(&fingerprint) {
+        write_file_cache(
+            &cache_path,
+            &cached_reader_result(&result),
+            &identity,
+            &fingerprint,
+        );
+    }
     result
 }
 
@@ -820,7 +824,8 @@ pub fn read_with_cache(
     };
     let roots = reader.cache_roots(ctx);
     if roots.is_empty() || cache_inside_roots(cache_dir, &roots) {
-        return reader.read(ctx);
+        let ctx = ctx.clone().without_usage_cache_dir();
+        return reader.read(&ctx);
     }
     let identity = identity_for(reader.harness_id(), &roots);
     let fingerprint = fingerprint_roots(&roots);
@@ -837,22 +842,24 @@ pub fn read_with_cache(
         };
     }
 
-    let result = reader.read(ctx);
-    write_cache(
-        cache_dir,
-        &path,
-        &CachedHarnessPayload {
-            events: cached_events(&result.events),
-            skipped: result.skipped.clone(),
-            warnings: result
-                .warnings
-                .iter()
-                .map(|warning| warning.message.clone())
-                .collect(),
-        },
-        &identity,
-        &fingerprint,
-    );
+    let result = reader.read_with_cache_roots(ctx, &roots);
+    if fingerprint_roots(&roots) == fingerprint {
+        write_cache(
+            cache_dir,
+            &path,
+            &CachedHarnessPayload {
+                events: cached_events(&result.events),
+                skipped: result.skipped.clone(),
+                warnings: result
+                    .warnings
+                    .iter()
+                    .map(|warning| warning.message.clone())
+                    .collect(),
+            },
+            &identity,
+            &fingerprint,
+        );
+    }
     result
 }
 
@@ -873,7 +880,8 @@ pub fn read_envelope_with_cache(
     };
     let roots = reader.cache_roots(ctx);
     if roots.is_empty() || cache_inside_roots(cache_dir, &roots) {
-        return serialize(&reader.read(ctx));
+        let ctx = ctx.clone().without_usage_cache_dir();
+        return serialize(&reader.read(&ctx));
     }
     let identity = identity_for(reader.harness_id(), &roots);
     let fingerprint = fingerprint_roots(&roots);
@@ -882,9 +890,11 @@ pub fn read_envelope_with_cache(
         return envelope;
     }
 
-    let result = reader.read(ctx);
+    let result = reader.read_with_cache_roots(ctx, &roots);
     let envelope = serialize(&result);
-    write_envelope_cache(cache_dir, &path, &identity, &fingerprint, &envelope);
+    if fingerprint_roots(&roots) == fingerprint {
+        write_envelope_cache(cache_dir, &path, &identity, &fingerprint, &envelope);
+    }
     envelope
 }
 
@@ -1166,6 +1176,84 @@ mod tests {
         fs::create_dir_all(&source).unwrap();
         let reader = CountingReader {
             root: source,
+            reads: AtomicUsize::new(0),
+        };
+        let ctx = ReaderContext::new(&*scratch);
+        let _ = read_with_cache(&reader, &ctx, Some(&cache));
+        let _ = read_with_cache(&reader, &ctx, Some(&cache));
+        assert_eq!(reader.reads.load(Ordering::SeqCst), 2);
+    }
+
+    struct CacheContextReader {
+        root: PathBuf,
+        saw_cache: AtomicUsize,
+    }
+
+    impl Reader for CacheContextReader {
+        fn harness_id(&self) -> &'static str {
+            "claude"
+        }
+
+        fn read(&self, ctx: &ReaderContext) -> ReaderResult {
+            if ctx.usage_cache_dir().is_some() {
+                self.saw_cache.fetch_add(1, Ordering::SeqCst);
+            }
+            ReaderResult::default()
+        }
+
+        fn cache_roots(&self, _ctx: &ReaderContext) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+    }
+
+    #[test]
+    fn cache_inside_a_source_root_disables_file_level_caching() {
+        let scratch = scratch_dir("usage-cache-nested-file-level");
+        let source = scratch.join("source");
+        let cache = source.join("cache");
+        fs::create_dir_all(&source).unwrap();
+        let reader = CacheContextReader {
+            root: source,
+            saw_cache: AtomicUsize::new(0),
+        };
+        let ctx = ReaderContext::new(&*scratch).with_usage_cache_dir(&cache);
+        let _ = read_with_cache(&reader, &ctx, Some(&cache));
+        assert_eq!(reader.saw_cache.load(Ordering::SeqCst), 0);
+    }
+
+    struct MutatingReader {
+        root: PathBuf,
+        file: PathBuf,
+        reads: AtomicUsize,
+    }
+
+    impl Reader for MutatingReader {
+        fn harness_id(&self) -> &'static str {
+            "claude"
+        }
+
+        fn read(&self, _ctx: &ReaderContext) -> ReaderResult {
+            let read = self.reads.fetch_add(1, Ordering::SeqCst);
+            fs::write(&self.file, format!("mutation-{read}\n")).unwrap();
+            ReaderResult::default()
+        }
+
+        fn cache_roots(&self, _ctx: &ReaderContext) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+    }
+
+    #[test]
+    fn unstable_sources_are_not_written_to_the_cache() {
+        let scratch = scratch_dir("usage-cache-unstable-source");
+        let source = scratch.join("source");
+        let cache = scratch.join("cache");
+        fs::create_dir_all(&source).unwrap();
+        let file = source.join("session.jsonl");
+        fs::write(&file, "initial\n").unwrap();
+        let reader = MutatingReader {
+            root: source,
+            file,
             reads: AtomicUsize::new(0),
         };
         let ctx = ReaderContext::new(&*scratch);

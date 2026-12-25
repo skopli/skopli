@@ -25,6 +25,14 @@ impl Reader for CodexReader {
         read_codex_cached(&root, ctx.usage_cache_dir())
     }
 
+    fn read_with_cache_roots(&self, ctx: &ReaderContext, roots: &[PathBuf]) -> ReaderResult {
+        let files: Vec<String> = roots
+            .iter()
+            .map(|file| file.to_string_lossy().into_owned())
+            .collect();
+        read_codex_files_cached(&files, ctx.usage_cache_dir())
+    }
+
     fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
         codex_session_files(&codex_root(ctx.env("CODEX_HOME"), ctx.home()))
             .into_iter()
@@ -768,10 +776,8 @@ pub fn read_codex(root: &Path) -> ReaderResult {
     read_codex_cached(root, None)
 }
 
-/// Read all codex usage events, optionally reusing unchanged rollout files.
-pub fn read_codex_cached(root: &Path, cache_dir: Option<&Path>) -> ReaderResult {
-    let files = codex_session_files(root);
-    let chunks = map_chunks(&files, |chunk| {
+fn read_codex_files_cached(files: &[String], cache_dir: Option<&Path>) -> ReaderResult {
+    let chunks = map_chunks(files, |chunk| {
         chunk
             .iter()
             .map(|file| parse_session_file_cached(file, cache_dir))
@@ -796,4 +802,9 @@ pub fn read_codex_cached(root: &Path, cache_dir: Option<&Path>) -> ReaderResult 
         skipped,
         warnings,
     }
+}
+
+/// Read all codex usage events, optionally reusing unchanged rollout files.
+pub fn read_codex_cached(root: &Path, cache_dir: Option<&Path>) -> ReaderResult {
+    read_codex_files_cached(&codex_session_files(root), cache_dir)
 }

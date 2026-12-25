@@ -199,6 +199,7 @@ The platform default is user-private, and cache artifacts are owner-only on Unix
 Unchanged harnesses reuse the exact serialized envelope after validating source file metadata and bounded content samples.
 When a source file changes, unchanged sibling files can still reuse their parser results in file-independent readers, so active log growth does not force every transcript in those readers to be parsed again.
 Cache corruption, cache I/O failure, or an ordinary source-tree change falls back to a fresh read.
+When Skopli detects that a source changed while it was being read, it returns the fresh read but does not write that unstable snapshot to the cache.
 Validation is designed for ordinary source-tree changes, not adversarial timestamp-preserving rewrites outside the sampled regions.
 The cache is bounded to 256 MiB; when a write exceeds that bound, the oldest-written artifacts are evicted.
 Do not point the cache at a directory readable or writable by untrusted users.

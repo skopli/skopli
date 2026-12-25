@@ -23,6 +23,14 @@ impl Reader for GeminiReader {
         read_gemini_cached(&root, ctx.usage_cache_dir())
     }
 
+    fn read_with_cache_roots(&self, ctx: &ReaderContext, roots: &[PathBuf]) -> ReaderResult {
+        let files: Vec<String> = roots
+            .iter()
+            .map(|file| file.to_string_lossy().into_owned())
+            .collect();
+        read_gemini_files_cached(&files, ctx.usage_cache_dir())
+    }
+
     fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
         gemini_transcript_files(&gemini_root(ctx.env("GEMINI_DATA_DIR"), ctx.home()))
     }
@@ -583,6 +591,15 @@ pub fn read_gemini(root: &Path) -> ReaderResult {
     read_gemini_cached(root, None)
 }
 
+fn read_gemini_files_cached(files: &[String], cache_dir: Option<&Path>) -> ReaderResult {
+    read_files_chunked_cached(files, "gemini", cache_dir, |file, skipped, warnings| {
+        let result = read_file(file);
+        skipped.extend(result.skipped);
+        warnings.extend(result.warnings);
+        result.events
+    })
+}
+
 pub fn read_gemini_cached(root: &Path, cache_dir: Option<&Path>) -> ReaderResult {
     let tmp = root.join("tmp");
     if !dir_exists(&tmp) {
@@ -592,12 +609,7 @@ pub fn read_gemini_cached(root: &Path, cache_dir: Option<&Path>) -> ReaderResult
         .into_iter()
         .map(|file| file.to_string_lossy().into_owned())
         .collect();
-    read_files_chunked_cached(&files, "gemini", cache_dir, |file, skipped, warnings| {
-        let result = read_file(file);
-        skipped.extend(result.skipped);
-        warnings.extend(result.warnings);
-        result.events
-    })
+    read_gemini_files_cached(&files, cache_dir)
 }
 
 #[cfg(test)]

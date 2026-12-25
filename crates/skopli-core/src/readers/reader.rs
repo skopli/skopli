@@ -52,6 +52,12 @@ impl ReaderContext {
         self
     }
 
+    /// Disable persistent usage caching in a cloned context.
+    pub fn without_usage_cache_dir(mut self) -> Self {
+        self.usage_cache_dir = None;
+        self
+    }
+
     /// The home directory.
     pub fn home(&self) -> &Path {
         &self.home
@@ -95,6 +101,15 @@ pub trait Reader {
 
     /// Read all usage events reachable from the roots the context resolves.
     fn read(&self, ctx: &ReaderContext) -> ReaderResult;
+
+    /// Read using the same source snapshot that persistent caching fingerprinted.
+    /// Readers whose cache roots are exact input files override this so a file
+    /// created after fingerprinting cannot be parsed into an artifact keyed by
+    /// the older file set. Directory-rooted readers use the ordinary read and
+    /// rely on post-read stability validation before an artifact is written.
+    fn read_with_cache_roots(&self, ctx: &ReaderContext, _roots: &[PathBuf]) -> ReaderResult {
+        self.read(ctx)
+    }
 
     /// Source files or directories that fully determine this reader's output.
     /// Persistent caching is enabled only for readers that override this. The
