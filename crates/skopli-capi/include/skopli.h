@@ -102,7 +102,7 @@ AgStatus ag_detect_harnesses(const char *opts_json, uintptr_t opts_len, AgBuf *o
 
 /**
  * Read usage across the selected harnesses. `opts_json`
- * (`{home?, env?, harnesses?, since?, until?, tz?, subagents?}`; null =
+ * (`{home?, env?, harnesses?, since?, until?, tz?, subagents?, cache?}`; null =
  * defaults) drives detection/filtering. Writes an
  * `{events, diagnostics, skipped}` JSON buffer to `*out`.
  *

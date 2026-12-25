@@ -50,7 +50,7 @@ namespace Skopli.Native
 
         /// <summary>
         ///  Read usage across the selected harnesses. `opts_json`
-        ///  (`{home?, env?, harnesses?, since?, until?, tz?, subagents?}`; null =
+        ///  (`{home?, env?, harnesses?, since?, until?, tz?, subagents?, cache?}`; null =
         ///  defaults) drives detection/filtering. Writes an
         ///  `{events, diagnostics, skipped}` JSON buffer to `*out`.
         ///
