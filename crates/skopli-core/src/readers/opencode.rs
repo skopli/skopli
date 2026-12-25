@@ -33,6 +33,14 @@ impl Reader for OpencodeReader {
         );
         read_opencode(&roots, "opencode")
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        opencode_roots(
+            ctx.env("OPENCODE_DATA_DIR"),
+            ctx.env("XDG_DATA_HOME"),
+            ctx.home(),
+        )
+    }
 }
 
 /// The MiMo Code reader wired into the harness registry. MiMo Code is an
@@ -54,6 +62,15 @@ impl Reader for MimocodeReader {
             ctx.home(),
         );
         read_opencode(&roots, "mimocode")
+    }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        mimocode_roots(
+            ctx.env("MIMOCODE_HOME"),
+            ctx.env("XDG_DATA_HOME"),
+            ctx.env("LOCALAPPDATA"),
+            ctx.home(),
+        )
     }
 }
 

@@ -22,6 +22,9 @@ export type ReadUsageOptions = PathResolverOptions & {
   // IANA timezone for date-only since/until bounds; defaults to the system timezone
   tz?: string;
   subagents?: "include" | "exclude";
+  // opt-in persistent usage cache: true uses the platform cache directory;
+  // a string or {dir} selects it explicitly
+  cache?: boolean | string | { dir?: string };
 };
 
 export type ReadUsageResult = {
@@ -138,6 +141,7 @@ async function gatherHarness(
     home: effectiveHome(options),
     env,
     cwd: effectiveCwd(options),
+    ...(options.cache === undefined ? {} : { cache: options.cache }),
   });
   return fromWire(await native().readHarness(harness, optionsJson));
 }

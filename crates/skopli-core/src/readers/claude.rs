@@ -23,7 +23,11 @@ impl Reader for ClaudeReader {
 
     fn read(&self, ctx: &ReaderContext) -> ReaderResult {
         let roots = claude_roots(ctx.env("CLAUDE_CONFIG_DIR"), ctx.home());
-        read_claude_transcripts(&roots, "claude")
+        read_claude_transcripts_cached(&roots, "claude", ctx.usage_cache_dir())
+    }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        claude_roots(ctx.env("CLAUDE_CONFIG_DIR"), ctx.home())
     }
 }
 
@@ -696,6 +700,14 @@ fn read_claude_file(file: &str, harness: &str) -> ReaderResult {
 /// event's harness literal so CodeBuddy Code (a Claude Code transcript clone)
 /// can reuse this reader by swapping its home dir and id.
 pub fn read_claude_transcripts(roots: &[PathBuf], harness: &str) -> ReaderResult {
+    read_claude_transcripts_cached(roots, harness, None)
+}
+
+pub fn read_claude_transcripts_cached(
+    roots: &[PathBuf],
+    harness: &str,
+    cache_dir: Option<&Path>,
+) -> ReaderResult {
     let mut events: Vec<UsageEvent> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     let mut warnings: Vec<ReaderWarning> = Vec::new();
@@ -710,7 +722,10 @@ pub fn read_claude_transcripts(roots: &[PathBuf], harness: &str) -> ReaderResult
         let parts = map_chunks(&files, |chunk| {
             let mut part = ReaderResult::default();
             for file in chunk {
-                let file_part = read_claude_file(file, harness);
+                let file_part =
+                    super::cache::read_source_file_with_cache(file, harness, cache_dir, || {
+                        read_claude_file(file, harness)
+                    });
                 part.events.extend(file_part.events);
                 part.skipped.extend(file_part.skipped);
                 part.warnings.extend(file_part.warnings);

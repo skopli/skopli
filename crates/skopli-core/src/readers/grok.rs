@@ -23,6 +23,10 @@ impl Reader for GrokReader {
         let home = grok_home(ctx.env("GROK_HOME"), ctx.home());
         read_grok(&home)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        vec![grok_home(ctx.env("GROK_HOME"), ctx.home())]
+    }
 }
 
 /// Resolve the grok home.

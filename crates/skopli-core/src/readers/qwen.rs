@@ -23,6 +23,10 @@ impl Reader for QwenReader {
         let root = qwen_projects_root(ctx.env("QWEN_DATA_DIR"), ctx.home());
         read_qwen(&root)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        vec![qwen_projects_root(ctx.env("QWEN_DATA_DIR"), ctx.home())]
+    }
 }
 
 /// Resolve the qwen projects root.

@@ -19,6 +19,7 @@
 
 use serde::Serialize;
 use serde_json::{Value, json};
+use skopli_core::readers::cache::{read_envelope_with_cache, read_with_cache};
 use skopli_core::readers::reader::ReaderContext;
 use skopli_core::readers::shared::ReaderWarning;
 use skopli_core::readers::{registered_reader, registered_readers};
@@ -153,7 +154,7 @@ pub fn read_usage(options: &ReadOptions) -> Value {
         {
             continue;
         }
-        let result = reader.read(&options.ctx);
+        let result = read_with_cache(reader.as_ref(), &options.ctx, options.ctx.usage_cache_dir());
 
         diagnostics.extend(result.warnings.iter().map(|w| warning_json(harness, w)));
         if !result.skipped.is_empty() {
@@ -227,26 +228,28 @@ pub fn read_harness(harness: &str, opts: &Value) -> String {
         })
         .expect("serialize empty read envelope");
     };
-    let result = reader.read(&crate::parse::context_from_options(opts));
-    let harness = reader.harness_id();
-    let diagnostics: Vec<HarnessDiagnostic> = result
-        .warnings
-        .iter()
-        .map(|warning| HarnessDiagnostic {
-            severity: "warning",
-            message: warning
-                .message
-                .strip_suffix('\n')
-                .unwrap_or(&warning.message),
-            harness,
+    let ctx = crate::parse::context_from_options(opts);
+    read_envelope_with_cache(reader.as_ref(), &ctx, ctx.usage_cache_dir(), |result| {
+        let harness = reader.harness_id();
+        let diagnostics: Vec<HarnessDiagnostic> = result
+            .warnings
+            .iter()
+            .map(|warning| HarnessDiagnostic {
+                severity: "warning",
+                message: warning
+                    .message
+                    .strip_suffix('\n')
+                    .unwrap_or(&warning.message),
+                harness,
+            })
+            .collect();
+        serde_json::to_string(&HarnessEnvelope {
+            events: &result.events,
+            diagnostics,
+            skipped: &result.skipped,
         })
-        .collect();
-    serde_json::to_string(&HarnessEnvelope {
-        events: &result.events,
-        diagnostics,
-        skipped: &result.skipped,
+        .expect("serialize read envelope")
     })
-    .expect("serialize read envelope")
 }
 
 /// The harness ids the core has a registered reader for.

@@ -81,13 +81,13 @@ impl<'de> serde::de::Visitor<'de> for ValidatedIgnoredVisitor {
 }
 
 #[derive(Clone, Copy)]
-enum NumberValue {
+pub(crate) enum NumberValue {
     I64(i64),
     U64(u64),
     F64(f64),
 }
 
-enum ScalarValue {
+pub(crate) enum ScalarValue {
     String(String),
     Number(NumberValue),
     Bool(bool),
@@ -164,6 +164,117 @@ impl<'de> Visitor<'de> for ScalarVisitor {
     }
 }
 
+pub(crate) enum CellValue {
+    Scalar(ScalarValue),
+    Null,
+    Other,
+}
+
+impl<'de> Deserialize<'de> for CellValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(CellVisitor)
+    }
+}
+
+struct CellVisitor;
+
+impl<'de> serde::de::Visitor<'de> for CellVisitor {
+    type Value = CellValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a token count cell")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(CellValue::Scalar(ScalarValue::Bool(value)))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(CellValue::Scalar(ScalarValue::Number(
+            crate::types::NumberValue::I64(value),
+        )))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(CellValue::Scalar(ScalarValue::Number(
+            crate::types::NumberValue::U64(value),
+        )))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+        Ok(CellValue::Scalar(ScalarValue::Number(
+            crate::types::NumberValue::F64(value),
+        )))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(CellValue::Scalar(ScalarValue::String(value.to_owned())))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(CellValue::Scalar(ScalarValue::String(value)))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(CellValue::Null)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(CellValue::Null)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq.next_element::<ValidatedIgnoredAny>()?.is_some() {}
+        Ok(CellValue::Other)
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        while map
+            .next_entry::<ValidatedIgnoredAny, ValidatedIgnoredAny>()?
+            .is_some()
+        {}
+        Ok(CellValue::Other)
+    }
+}
+
+pub(crate) fn cell_f64(value: Option<&CellValue>) -> Option<f64> {
+    match value {
+        Some(CellValue::Scalar(value)) => scalar_f64(value),
+        _ => None,
+    }
+}
+
+pub(crate) fn required_cell_value(value: Option<&CellValue>) -> Option<u64> {
+    cell_f64(value).filter(|n| *n >= 0.0).map(|n| n as u64)
+}
+
+pub(crate) fn optional_cell_value(value: Option<&CellValue>) -> Option<u64> {
+    match value {
+        None | Some(CellValue::Null) => Some(0),
+        _ => cell_f64(value).filter(|n| *n >= 0.0).map(|n| n as u64),
+    }
+}
+
+pub(crate) fn scalar_json(value: &ScalarValue) -> serde_json::Value {
+    match value {
+        ScalarValue::String(value) => serde_json::Value::String(value.clone()),
+        ScalarValue::Number(NumberValue::I64(value)) => serde_json::Value::from(*value),
+        ScalarValue::Number(NumberValue::U64(value)) => serde_json::Value::from(*value),
+        ScalarValue::Number(NumberValue::F64(value)) => serde_json::Value::from(*value),
+        ScalarValue::Bool(value) => serde_json::Value::Bool(*value),
+        ScalarValue::Other => serde_json::Value::Null,
+    }
+}
+
 fn finite_integral_u64(value: f64) -> Option<u64> {
     (value.is_finite() && value >= 0.0 && value.fract() == 0.0).then_some(value as u64)
 }
@@ -177,7 +288,7 @@ fn scalar_u64(value: &ScalarValue) -> Option<u64> {
     }
 }
 
-fn scalar_f64(value: &ScalarValue) -> Option<f64> {
+pub(crate) fn scalar_f64(value: &ScalarValue) -> Option<f64> {
     match value {
         ScalarValue::Number(NumberValue::U64(value)) => Some(*value as f64),
         ScalarValue::Number(NumberValue::I64(value)) => Some(*value as f64),
@@ -190,6 +301,13 @@ fn scalar_bool(value: &ScalarValue) -> bool {
     matches!(value, ScalarValue::Bool(true))
 }
 
+pub(crate) fn scalar_string(value: &Option<ScalarValue>) -> Option<String> {
+    match value {
+        Some(ScalarValue::String(value)) => Some(value.clone()),
+        _ => None,
+    }
+}
+
 fn required_string<E: de::Error>(value: Option<ScalarValue>, field: &str) -> Result<String, E> {
     match value {
         Some(ScalarValue::String(value)) => Ok(value),
@@ -197,7 +315,7 @@ fn required_string<E: de::Error>(value: Option<ScalarValue>, field: &str) -> Res
     }
 }
 
-fn optional_string(value: Option<ScalarValue>) -> Option<String> {
+pub(crate) fn optional_string(value: Option<ScalarValue>) -> Option<String> {
     match value {
         Some(ScalarValue::String(value)) => Some(value),
         _ => None,

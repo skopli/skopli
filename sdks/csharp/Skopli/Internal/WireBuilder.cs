@@ -50,6 +50,15 @@ internal static class WireBuilder
         {
             obj["subagents"] = "exclude";
         }
+        if (options.Cache is not null)
+        {
+            var cache = new JsonObject();
+            if (options.Cache.Dir is not null)
+            {
+                cache["dir"] = options.Cache.Dir;
+            }
+            obj["cache"] = cache;
+        }
         return obj.Count == 0 ? null : Json.Serialize(obj);
     }
 

@@ -35,6 +35,14 @@ impl Reader for ReasonixReader {
         let home = reasonix_home(ctx.env("REASONIX_HOME"), ctx.env("APPDATA"), ctx.home());
         read_reasonix(&home)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        vec![reasonix_home(
+            ctx.env("REASONIX_HOME"),
+            ctx.env("APPDATA"),
+            ctx.home(),
+        )]
+    }
 }
 
 const HARNESS: &str = "reasonix";

@@ -5,10 +5,10 @@ use serde_json::Value;
 use super::gemini_core::{GEMINI_TOKEN_FIELDS, parse_gemini_tokens};
 use super::reader::{Reader, ReaderContext};
 use super::shared::{
-    JsonlLine, ReaderResult, ReaderWarning, as_string, dir_exists, file_mtime_iso, is_record,
-    list_files, read_json, read_jsonl_lines,
+    MAX_READER_FILE_BYTES, ReaderResult, ReaderWarning, dir_exists, file_mtime_iso, list_files,
+    non_object_methods, read_files_chunked_cached, read_text_file,
 };
-use crate::types::UsageEvent;
+use crate::types::{ScalarValue, UsageEvent, ValidatedIgnoredAny, scalar_json, scalar_string};
 
 /// The gemini reader wired into the harness registry.
 pub struct GeminiReader;
@@ -20,7 +20,11 @@ impl Reader for GeminiReader {
 
     fn read(&self, ctx: &ReaderContext) -> ReaderResult {
         let root = gemini_root(ctx.env("GEMINI_DATA_DIR"), ctx.home());
-        read_gemini(&root)
+        read_gemini_cached(&root, ctx.usage_cache_dir())
+    }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        vec![gemini_root(ctx.env("GEMINI_DATA_DIR"), ctx.home())]
     }
 }
 
@@ -32,6 +36,317 @@ pub fn gemini_root(config_dir: Option<&str>, home: &Path) -> PathBuf {
         return PathBuf::from(override_val);
     }
     home.join(".gemini")
+}
+
+#[derive(Default)]
+struct GeminiTokens {
+    input: Option<ScalarValue>,
+    output: Option<ScalarValue>,
+    cached: Option<ScalarValue>,
+    thoughts: Option<ScalarValue>,
+    tool: Option<ScalarValue>,
+    total: Option<ScalarValue>,
+}
+
+enum GeminiTokensValue {
+    Object(GeminiTokens),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for GeminiTokensValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(GeminiTokensVisitor)
+    }
+}
+
+struct GeminiTokensVisitor;
+
+impl<'de> serde::de::Visitor<'de> for GeminiTokensVisitor {
+    type Value = GeminiTokensValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("gemini tokens")
+    }
+
+    non_object_methods!(GeminiTokensValue::Other);
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut out = GeminiTokens::default();
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "input" => out.input = Some(map.next_value::<ScalarValue>()?),
+                "output" => out.output = Some(map.next_value::<ScalarValue>()?),
+                "cached" => out.cached = Some(map.next_value::<ScalarValue>()?),
+                "thoughts" => out.thoughts = Some(map.next_value::<ScalarValue>()?),
+                "tool" => out.tool = Some(map.next_value::<ScalarValue>()?),
+                "total" => out.total = Some(map.next_value::<ScalarValue>()?),
+                _ => {
+                    map.next_value::<ValidatedIgnoredAny>()?;
+                }
+            }
+        }
+        Ok(GeminiTokensValue::Object(out))
+    }
+}
+
+impl GeminiTokens {
+    fn to_json(&self) -> Value {
+        let mut out = serde_json::Map::new();
+        for (key, value) in [
+            ("input", &self.input),
+            ("output", &self.output),
+            ("cached", &self.cached),
+            ("thoughts", &self.thoughts),
+            ("tool", &self.tool),
+            ("total", &self.total),
+        ] {
+            if let Some(value) = value {
+                out.insert(key.to_owned(), scalar_json(value));
+            }
+        }
+        Value::Object(out)
+    }
+}
+
+struct GeminiRecord {
+    kind: Option<ScalarValue>,
+    id: Option<ScalarValue>,
+    timestamp: Option<ScalarValue>,
+    model: Option<ScalarValue>,
+    tokens: Option<GeminiTokensValue>,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum GeminiRecordValue {
+    Object(GeminiRecord),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for GeminiRecordValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(GeminiRecordVisitor)
+    }
+}
+
+struct GeminiRecordVisitor;
+
+impl<'de> serde::de::Visitor<'de> for GeminiRecordVisitor {
+    type Value = GeminiRecordValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("gemini record")
+    }
+
+    non_object_methods!(GeminiRecordValue::Other);
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut out = GeminiRecord {
+            kind: None,
+            id: None,
+            timestamp: None,
+            model: None,
+            tokens: None,
+        };
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "type" => out.kind = Some(map.next_value::<ScalarValue>()?),
+                "id" => out.id = Some(map.next_value::<ScalarValue>()?),
+                "timestamp" => out.timestamp = Some(map.next_value::<ScalarValue>()?),
+                "model" => out.model = Some(map.next_value::<ScalarValue>()?),
+                "tokens" => out.tokens = Some(map.next_value::<GeminiTokensValue>()?),
+                _ => {
+                    map.next_value::<ValidatedIgnoredAny>()?;
+                }
+            }
+        }
+        Ok(GeminiRecordValue::Object(out))
+    }
+}
+
+enum GeminiMessagesValue {
+    Array(Vec<GeminiRecordValue>),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for GeminiMessagesValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(GeminiMessagesVisitor)
+    }
+}
+
+struct GeminiMessagesVisitor;
+
+impl<'de> serde::de::Visitor<'de> for GeminiMessagesVisitor {
+    type Value = GeminiMessagesValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("gemini messages")
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(GeminiMessagesValue::Other)
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(GeminiMessagesValue::Other)
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(GeminiMessagesValue::Other)
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(GeminiMessagesValue::Other)
+    }
+
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+        Ok(GeminiMessagesValue::Other)
+    }
+
+    fn visit_string<E>(self, _value: String) -> Result<Self::Value, E> {
+        Ok(GeminiMessagesValue::Other)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(GeminiMessagesValue::Other)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(GeminiMessagesValue::Other)
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        while map
+            .next_entry::<ValidatedIgnoredAny, ValidatedIgnoredAny>()?
+            .is_some()
+        {}
+        Ok(GeminiMessagesValue::Other)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let mut out = Vec::new();
+        while let Some(value) = seq.next_element::<GeminiRecordValue>()? {
+            out.push(value);
+        }
+        Ok(GeminiMessagesValue::Array(out))
+    }
+}
+
+enum GeminiDocument {
+    Array(Vec<GeminiRecordValue>),
+    Object {
+        messages: Option<GeminiMessagesValue>,
+        model: Option<ScalarValue>,
+        session_id: Option<ScalarValue>,
+    },
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for GeminiDocument {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(GeminiDocumentVisitor)
+    }
+}
+
+struct GeminiDocumentVisitor;
+
+impl<'de> serde::de::Visitor<'de> for GeminiDocumentVisitor {
+    type Value = GeminiDocument;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("gemini chat document")
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(GeminiDocument::Other)
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(GeminiDocument::Other)
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(GeminiDocument::Other)
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(GeminiDocument::Other)
+    }
+
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+        Ok(GeminiDocument::Other)
+    }
+
+    fn visit_string<E>(self, _value: String) -> Result<Self::Value, E> {
+        Ok(GeminiDocument::Other)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(GeminiDocument::Other)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(GeminiDocument::Other)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let mut out = Vec::new();
+        while let Some(value) = seq.next_element::<GeminiRecordValue>()? {
+            out.push(value);
+        }
+        Ok(GeminiDocument::Array(out))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut messages = None;
+        let mut model = None;
+        let mut session_id = None;
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "messages" => messages = Some(map.next_value::<GeminiMessagesValue>()?),
+                "model" => model = Some(map.next_value::<ScalarValue>()?),
+                "sessionId" => session_id = Some(map.next_value::<ScalarValue>()?),
+                _ => {
+                    map.next_value::<ValidatedIgnoredAny>()?;
+                }
+            }
+        }
+        Ok(GeminiDocument::Object {
+            messages,
+            model,
+            session_id,
+        })
+    }
 }
 
 struct FileContext {
@@ -46,30 +361,29 @@ struct ToEvent {
     malformed: bool,
 }
 
-fn to_event(raw: &Value, index: usize, ctx: &FileContext, turn: bool) -> ToEvent {
-    if !is_record(raw) {
-        return ToEvent {
-            event: None,
-            malformed: true,
-        };
-    }
-    let tokens = raw.get("tokens");
-    let tokens = match tokens {
-        Some(t) if is_record(t) => t,
+fn to_event(raw: &GeminiRecordValue, index: usize, ctx: &FileContext, turn: bool) -> ToEvent {
+    let raw = match raw {
+        GeminiRecordValue::Object(raw) => raw,
+        GeminiRecordValue::Other => {
+            return ToEvent {
+                event: None,
+                malformed: true,
+            };
+        }
+    };
+    let tokens = match raw.tokens.as_ref() {
+        Some(GeminiTokensValue::Object(tokens)) => tokens,
         _ => {
-            let malformed = raw.get("type").and_then(Value::as_str) == Some("gemini")
-                || raw.get("tokens").is_some();
+            let malformed =
+                scalar_string(&raw.kind).as_deref() == Some("gemini") || raw.tokens.is_some();
             return ToEvent {
                 event: None,
                 malformed,
             };
         }
     };
-    let model = raw
-        .get("model")
-        .and_then(as_string)
-        .or_else(|| ctx.fallback_model.clone());
-    let parsed_tokens = parse_gemini_tokens(tokens, &GEMINI_TOKEN_FIELDS);
+    let model = scalar_string(&raw.model).or_else(|| ctx.fallback_model.clone());
+    let parsed_tokens = parse_gemini_tokens(&tokens.to_json(), &GEMINI_TOKEN_FIELDS);
     let (model, parsed_tokens) = match (model, parsed_tokens) {
         (Some(m), Some(t)) => (m, t),
         _ => {
@@ -82,15 +396,10 @@ fn to_event(raw: &Value, index: usize, ctx: &FileContext, turn: bool) -> ToEvent
     ToEvent {
         event: Some(UsageEvent {
             harness: "gemini".to_owned(),
-            timestamp: raw
-                .get("timestamp")
-                .and_then(as_string)
+            timestamp: scalar_string(&raw.timestamp)
                 .unwrap_or_else(|| ctx.fallback_timestamp.clone()),
             session_id: ctx.session_id.clone(),
-            message_id: raw
-                .get("id")
-                .and_then(as_string)
-                .unwrap_or_else(|| format!("{}:{index}", ctx.file)),
+            message_id: scalar_string(&raw.id).unwrap_or_else(|| format!("{}:{index}", ctx.file)),
             turn,
             subagent: false,
             model,
@@ -104,77 +413,148 @@ fn to_event(raw: &Value, index: usize, ctx: &FileContext, turn: bool) -> ToEvent
     }
 }
 
-fn collect_events(
-    messages: &[(usize, Value)],
-    ctx: &FileContext,
-    events: &mut Vec<UsageEvent>,
-    skipped: &mut Vec<String>,
-    warnings: &mut Vec<ReaderWarning>,
-) {
-    let mut prev_was_user = false;
-    for (index, value) in messages {
-        if is_record(value) && value.get("type").and_then(Value::as_str) == Some("user") {
-            prev_was_user = true;
-            continue;
+struct Collector<'a> {
+    ctx: &'a FileContext,
+    events: Vec<UsageEvent>,
+    skipped: Vec<String>,
+    warnings: Vec<ReaderWarning>,
+    prev_was_user: bool,
+}
+
+impl<'a> Collector<'a> {
+    fn new(ctx: &'a FileContext) -> Self {
+        Self {
+            ctx,
+            events: Vec::new(),
+            skipped: Vec::new(),
+            warnings: Vec::new(),
+            prev_was_user: false,
         }
-        let result = to_event(value, *index, ctx, prev_was_user);
+    }
+
+    fn push(&mut self, index: usize, value: &GeminiRecordValue) {
+        if matches!(value, GeminiRecordValue::Object(raw) if scalar_string(&raw.kind).as_deref() == Some("user"))
+        {
+            self.prev_was_user = true;
+            return;
+        }
+        let result = to_event(value, index, self.ctx, self.prev_was_user);
         if result.malformed {
-            let location = format!("{}:{}", ctx.file, index + 1);
-            warnings.push(ReaderWarning {
+            let location = format!("{}:{}", self.ctx.file, index + 1);
+            self.warnings.push(ReaderWarning {
                 message: format!("skipping malformed gemini record {location}\n"),
             });
-            skipped.push(location);
+            self.skipped.push(location);
         } else if let Some(event) = result.event {
-            events.push(event);
-            prev_was_user = false;
+            self.events.push(event);
+            self.prev_was_user = false;
         }
     }
 }
 
-struct Extracted {
-    messages: Vec<Value>,
-    model: Option<String>,
-    session_id: Option<String>,
+fn read_jsonl_file(file: &str) -> ReaderResult {
+    let mut out = ReaderResult::default();
+    let content = match std::fs::read_to_string(file) {
+        Ok(content) => content,
+        Err(_) => {
+            out.warnings.push(ReaderWarning {
+                message: format!("skipping unreadable file {file}\n"),
+            });
+            out.skipped.push(file.to_owned());
+            return out;
+        }
+    };
+    let ctx = FileContext {
+        file: file.to_owned(),
+        session_id: file.to_owned(),
+        fallback_model: None,
+        fallback_timestamp: file_mtime_iso(file),
+    };
+    let mut collector = Collector::new(&ctx);
+    for (index, raw) in content.split('\n').enumerate() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<GeminiRecordValue>(line) {
+            Ok(value) => collector.push(index, &value),
+            Err(_) => {
+                let loc = format!("{file}:{}", index + 1);
+                collector.warnings.push(ReaderWarning {
+                    message: format!("skipping malformed line {loc}\n"),
+                });
+                collector.skipped.push(loc);
+            }
+        }
+    }
+    out.events = collector.events;
+    out.skipped.extend(collector.skipped);
+    out.warnings.extend(collector.warnings);
+    out
 }
 
-fn extract_messages(parsed: &Value) -> Extracted {
-    if let Value::Array(arr) = parsed {
-        return Extracted {
-            messages: arr.clone(),
-            model: None,
-            session_id: None,
-        };
-    }
-    if is_record(parsed) {
-        let model = parsed.get("model").and_then(as_string);
-        let session_id = parsed.get("sessionId").and_then(as_string);
-        if let Some(Value::Array(messages)) = parsed.get("messages") {
-            return Extracted {
-                messages: messages.clone(),
-                model,
-                session_id,
+fn read_json_file(file: &str) -> ReaderResult {
+    let mut out = ReaderResult::default();
+    let parsed = read_text_file(file, MAX_READER_FILE_BYTES)
+        .and_then(|content| serde_json::from_str::<GeminiDocument>(&content).ok());
+    let parsed = match parsed {
+        Some(parsed) => parsed,
+        None => {
+            out.warnings.push(ReaderWarning {
+                message: format!("skipping unreadable gemini chat {file}\n"),
+            });
+            out.skipped.push(file.to_owned());
+            return out;
+        }
+    };
+    let (messages, model, session_id) = match parsed {
+        GeminiDocument::Array(messages) => (messages, None, None),
+        GeminiDocument::Object {
+            messages,
+            model,
+            session_id,
+        } => {
+            let messages = match messages {
+                Some(GeminiMessagesValue::Array(messages)) => messages,
+                _ => Vec::new(),
             };
+            (messages, scalar_string(&model), scalar_string(&session_id))
         }
+        GeminiDocument::Other => (Vec::new(), None, None),
+    };
+    let ctx = FileContext {
+        file: file.to_owned(),
+        session_id: session_id.unwrap_or_else(|| file.to_owned()),
+        fallback_model: model,
+        fallback_timestamp: file_mtime_iso(file),
+    };
+    let mut collector = Collector::new(&ctx);
+    for (index, message) in messages.iter().enumerate() {
+        collector.push(index, message);
     }
-    Extracted {
-        messages: Vec::new(),
-        model: None,
-        session_id: None,
+    out.events = collector.events;
+    out.skipped.extend(collector.skipped);
+    out.warnings.extend(collector.warnings);
+    out
+}
+
+fn read_file(file: &str) -> ReaderResult {
+    if file.ends_with(".jsonl") {
+        read_jsonl_file(file)
+    } else {
+        read_json_file(file)
     }
 }
 
 /// Read all gemini usage events from the given root.
 pub fn read_gemini(root: &Path) -> ReaderResult {
-    let mut events: Vec<UsageEvent> = Vec::new();
-    let mut skipped: Vec<String> = Vec::new();
-    let mut warnings: Vec<ReaderWarning> = Vec::new();
+    read_gemini_cached(root, None)
+}
+
+pub fn read_gemini_cached(root: &Path, cache_dir: Option<&Path>) -> ReaderResult {
     let tmp = root.join("tmp");
     if !dir_exists(&tmp) {
-        return ReaderResult {
-            events,
-            skipped,
-            warnings,
-        };
+        return ReaderResult::default();
     }
     let chats_marker = format!("{MAIN_SEPARATOR}chats{MAIN_SEPARATOR}");
     let files: Vec<String> = list_files(&tmp, |name| {
@@ -183,64 +563,10 @@ pub fn read_gemini(root: &Path) -> ReaderResult {
     .into_iter()
     .filter(|file| file.contains(&chats_marker))
     .collect();
-
-    for file in files {
-        let fallback_timestamp = file_mtime_iso(&file);
-        if file.ends_with(".jsonl") {
-            let lines = match read_jsonl_lines(&file, &mut skipped, &mut warnings) {
-                Some(l) => l,
-                None => continue,
-            };
-            let msgs: Vec<(usize, Value)> = lines
-                .into_iter()
-                .map(|JsonlLine { index, value }| (index, value))
-                .collect();
-            collect_events(
-                &msgs,
-                &FileContext {
-                    file: file.clone(),
-                    session_id: file.clone(),
-                    fallback_model: None,
-                    fallback_timestamp,
-                },
-                &mut events,
-                &mut skipped,
-                &mut warnings,
-            );
-            continue;
-        }
-        let parsed = match read_json(&file) {
-            Some(p) => p,
-            None => {
-                warnings.push(ReaderWarning {
-                    message: format!("skipping unreadable gemini chat {file}\n"),
-                });
-                skipped.push(file.clone());
-                continue;
-            }
-        };
-        let Extracted {
-            messages,
-            model,
-            session_id,
-        } = extract_messages(&parsed);
-        let indexed: Vec<(usize, Value)> = messages.into_iter().enumerate().collect();
-        collect_events(
-            &indexed,
-            &FileContext {
-                file: file.clone(),
-                session_id: session_id.unwrap_or_else(|| file.clone()),
-                fallback_model: model,
-                fallback_timestamp,
-            },
-            &mut events,
-            &mut skipped,
-            &mut warnings,
-        );
-    }
-    ReaderResult {
-        events,
-        skipped,
-        warnings,
-    }
+    read_files_chunked_cached(&files, "gemini", cache_dir, |file, skipped, warnings| {
+        let result = read_file(file);
+        skipped.extend(result.skipped);
+        warnings.extend(result.warnings);
+        result.events
+    })
 }

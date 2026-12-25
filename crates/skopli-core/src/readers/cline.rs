@@ -32,6 +32,19 @@ impl Reader for ClineReader {
         );
         read_cline(&ext_roots, &cli_roots)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        {
+            let mut roots = cline_task_roots(ctx.env("APPDATA"), ctx.home());
+            roots.extend(cline_cli_session_roots(
+                ctx.env("CLINE_SESSION_DATA_DIR"),
+                ctx.env("CLINE_DATA_DIR"),
+                ctx.env("CLINE_DIR"),
+                ctx.home(),
+            ));
+            roots
+        }
+    }
 }
 
 /// Resolve the cline VS Code extension task roots.

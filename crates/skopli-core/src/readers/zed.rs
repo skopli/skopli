@@ -31,6 +31,14 @@ impl Reader for ZedReader {
         let paths = zed_db_paths(ctx.env("ZED_DATA_DIR"), ctx.env("LOCALAPPDATA"), ctx.home());
         read_zed(&paths)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        super::cache::sqlite_source_paths(&zed_db_paths(
+            ctx.env("ZED_DATA_DIR"),
+            ctx.env("LOCALAPPDATA"),
+            ctx.home(),
+        ))
+    }
 }
 
 /// Resolve the zed database paths.

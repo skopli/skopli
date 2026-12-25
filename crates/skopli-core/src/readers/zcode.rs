@@ -29,6 +29,10 @@ impl Reader for ZcodeReader {
         let root = zcode_root(ctx.env("ZCODE_DATA_DIR"), ctx.home());
         read_zcode(&root)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        vec![zcode_root(ctx.env("ZCODE_DATA_DIR"), ctx.home())]
+    }
 }
 
 const ZCODE_PROVIDER: &str = "zhipu";

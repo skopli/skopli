@@ -27,6 +27,10 @@ impl Reader for KiloReader {
         let path = kilo_db_path(ctx.env("KILO_DATA_DIR"), ctx.home());
         read_kilo(&path)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        super::cache::sqlite_source_paths(&[kilo_db_path(ctx.env("KILO_DATA_DIR"), ctx.home())])
+    }
 }
 
 /// Resolve the kilo database path. `KILO_DATA_DIR` overrides, else

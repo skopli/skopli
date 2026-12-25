@@ -42,6 +42,10 @@ impl Reader for CherryStudioReader {
         let paths = cherrystudio_db_paths(ctx.env("APPDATA"), ctx.home());
         read_cherrystudio(&paths)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        super::cache::sqlite_source_paths(&cherrystudio_db_paths(ctx.env("APPDATA"), ctx.home()))
+    }
 }
 
 /// Resolve the Cherry Studio database paths. The DB lives under the Electron

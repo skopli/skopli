@@ -7,10 +7,13 @@ use serde_json::Value;
 use super::reader::{Reader, ReaderContext};
 use super::shared::{
     MAX_READER_FILE_BYTES, ReaderResult, ReaderWarning, as_string, date_parse_ms, file_mtime_iso,
-    file_stem_name, is_record, list_files, optional_cell, parse_timestamp_to_iso, read_json,
-    read_text_file, reparse_iso, required_cell,
+    file_stem_name, is_record, list_files, map_chunks, non_object_methods, optional_cell,
+    parse_timestamp_to_iso, read_json, read_text_file, reparse_iso, required_cell,
 };
-use crate::types::{TokenCounts, UsageEvent};
+use crate::types::{
+    CellValue, ScalarValue, TokenCounts, UsageEvent, ValidatedIgnoredAny, optional_cell_value,
+    required_cell_value, scalar_json, scalar_string,
+};
 
 const TURN_FIGURES_MARKER: &str = "\"agent_turn_figures\"";
 
@@ -25,6 +28,13 @@ impl Reader for DroidReader {
     fn read(&self, ctx: &ReaderContext) -> ReaderResult {
         let root = droid_sessions_root(ctx.env("DROID_SESSIONS_DIR"), ctx.home());
         read_droid(&root)
+    }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        vec![droid_sessions_root(
+            ctx.env("DROID_SESSIONS_DIR"),
+            ctx.home(),
+        )]
     }
 }
 
@@ -208,7 +218,7 @@ struct OutcomeMeta {
 
 struct RawFigure {
     line_no: usize,
-    value: Value,
+    value: DroidFigureLine,
     outcome: Option<OutcomeMeta>,
     prev_ts: Option<String>,
     next_ts: Option<String>,
@@ -301,14 +311,391 @@ impl JsonlStamp {
     }
 }
 
+#[derive(Default)]
+struct DroidTokenCells {
+    input_tokens: Option<CellValue>,
+    output_tokens: Option<CellValue>,
+    cache_read_tokens: Option<CellValue>,
+    cache_creation_tokens: Option<CellValue>,
+    thinking_tokens: Option<CellValue>,
+    model_calls: Option<CellValue>,
+}
+
+impl<'de> serde::Deserialize<'de> for DroidTokenCells {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(DroidTokenCellsVisitor)
+    }
+}
+
+struct DroidTokenCellsVisitor;
+
+impl<'de> serde::de::Visitor<'de> for DroidTokenCellsVisitor {
+    type Value = DroidTokenCells;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("droid token usage")
+    }
+
+    non_object_methods!(DroidTokenCells::default());
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut out = DroidTokenCells::default();
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "inputTokens" => out.input_tokens = Some(map.next_value::<CellValue>()?),
+                "outputTokens" => out.output_tokens = Some(map.next_value::<CellValue>()?),
+                "cacheReadTokens" => out.cache_read_tokens = Some(map.next_value::<CellValue>()?),
+                "cacheCreationTokens" => {
+                    out.cache_creation_tokens = Some(map.next_value::<CellValue>()?)
+                }
+                "thinkingTokens" => out.thinking_tokens = Some(map.next_value::<CellValue>()?),
+                "modelCalls" => out.model_calls = Some(map.next_value::<CellValue>()?),
+                _ => {
+                    map.next_value::<ValidatedIgnoredAny>()?;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn strict_tokens_cells(cells: &DroidTokenCells) -> Option<TokenCounts> {
+    Some(TokenCounts {
+        input: required_cell_value(cells.input_tokens.as_ref())?,
+        output: required_cell_value(cells.output_tokens.as_ref())?,
+        cache_read: optional_cell_value(cells.cache_read_tokens.as_ref())?,
+        cache_write: optional_cell_value(cells.cache_creation_tokens.as_ref())?,
+        cache_write1h: None,
+        reasoning: optional_cell_value(cells.thinking_tokens.as_ref())?,
+    })
+}
+
+enum DroidModelEntryValue {
+    Object(DroidTokenCells),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for DroidModelEntryValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(DroidModelEntryVisitor)
+    }
+}
+
+struct DroidModelEntryVisitor;
+
+impl<'de> serde::de::Visitor<'de> for DroidModelEntryVisitor {
+    type Value = DroidModelEntryValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("droid model token usage")
+    }
+
+    non_object_methods!(DroidModelEntryValue::Other);
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut out = DroidTokenCells::default();
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "inputTokens" => out.input_tokens = Some(map.next_value::<CellValue>()?),
+                "outputTokens" => out.output_tokens = Some(map.next_value::<CellValue>()?),
+                "cacheReadTokens" => out.cache_read_tokens = Some(map.next_value::<CellValue>()?),
+                "cacheCreationTokens" => {
+                    out.cache_creation_tokens = Some(map.next_value::<CellValue>()?)
+                }
+                "thinkingTokens" => out.thinking_tokens = Some(map.next_value::<CellValue>()?),
+                "modelCalls" => out.model_calls = Some(map.next_value::<CellValue>()?),
+                _ => {
+                    map.next_value::<ValidatedIgnoredAny>()?;
+                }
+            }
+        }
+        Ok(DroidModelEntryValue::Object(out))
+    }
+}
+
+enum DroidByModelValue {
+    Object(HashMap<String, DroidModelEntryValue>),
+    Null,
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for DroidByModelValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(DroidByModelVisitor)
+    }
+}
+
+struct DroidByModelVisitor;
+
+impl<'de> serde::de::Visitor<'de> for DroidByModelVisitor {
+    type Value = DroidByModelValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("droid per-model token usage")
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(DroidByModelValue::Null)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(DroidByModelValue::Null)
+    }
+
+    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        Ok(DroidByModelValue::Other)
+    }
+
+    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        Ok(DroidByModelValue::Other)
+    }
+
+    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        Ok(DroidByModelValue::Other)
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(DroidByModelValue::Other)
+    }
+
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+        Ok(DroidByModelValue::Other)
+    }
+
+    fn visit_string<E>(self, _value: String) -> Result<Self::Value, E> {
+        Ok(DroidByModelValue::Other)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        while seq.next_element::<ValidatedIgnoredAny>()?.is_some() {}
+        Ok(DroidByModelValue::Other)
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut out = HashMap::new();
+        while let Some(key) = map.next_key::<String>()? {
+            out.insert(key, map.next_value::<DroidModelEntryValue>()?);
+        }
+        Ok(DroidByModelValue::Object(out))
+    }
+}
+
+struct DroidTokenUsage {
+    cells: DroidTokenCells,
+    by_model: Option<DroidByModelValue>,
+}
+
+enum DroidTokenUsageValue {
+    Object(DroidTokenUsage),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for DroidTokenUsageValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(DroidTokenUsageVisitor)
+    }
+}
+
+struct DroidTokenUsageVisitor;
+
+impl<'de> serde::de::Visitor<'de> for DroidTokenUsageVisitor {
+    type Value = DroidTokenUsageValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("droid token usage")
+    }
+
+    non_object_methods!(DroidTokenUsageValue::Other);
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut cells = DroidTokenCells::default();
+        let mut by_model = None;
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "inputTokens" => cells.input_tokens = Some(map.next_value::<CellValue>()?),
+                "outputTokens" => cells.output_tokens = Some(map.next_value::<CellValue>()?),
+                "cacheReadTokens" => cells.cache_read_tokens = Some(map.next_value::<CellValue>()?),
+                "cacheCreationTokens" => {
+                    cells.cache_creation_tokens = Some(map.next_value::<CellValue>()?)
+                }
+                "thinkingTokens" => cells.thinking_tokens = Some(map.next_value::<CellValue>()?),
+                "byModel" => by_model = Some(map.next_value::<DroidByModelValue>()?),
+                _ => {
+                    map.next_value::<ValidatedIgnoredAny>()?;
+                }
+            }
+        }
+        Ok(DroidTokenUsageValue::Object(DroidTokenUsage {
+            cells,
+            by_model,
+        }))
+    }
+}
+
+struct DroidFigures {
+    token_usage: Option<DroidTokenUsageValue>,
+}
+
+enum DroidFiguresValue {
+    Object(DroidFigures),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for DroidFiguresValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(DroidFiguresVisitor)
+    }
+}
+
+struct DroidFiguresVisitor;
+
+impl<'de> serde::de::Visitor<'de> for DroidFiguresVisitor {
+    type Value = DroidFiguresValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("droid figures")
+    }
+
+    non_object_methods!(DroidFiguresValue::Other);
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut token_usage = None;
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "tokenUsage" => token_usage = Some(map.next_value::<DroidTokenUsageValue>()?),
+                _ => {
+                    map.next_value::<ValidatedIgnoredAny>()?;
+                }
+            }
+        }
+        Ok(DroidFiguresValue::Object(DroidFigures { token_usage }))
+    }
+}
+
+struct DroidFigureLine {
+    kind: Option<ScalarValue>,
+    id: Option<ScalarValue>,
+    timestamp: Option<ScalarValue>,
+    turn_id: Option<ScalarValue>,
+    answer_message_id: Option<ScalarValue>,
+    figures: Option<DroidFiguresValue>,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum DroidFigureLineValue {
+    Object(DroidFigureLine),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for DroidFigureLineValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(DroidFigureLineVisitor)
+    }
+}
+
+struct DroidFigureLineVisitor;
+
+impl<'de> serde::de::Visitor<'de> for DroidFigureLineVisitor {
+    type Value = DroidFigureLineValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("droid figure line")
+    }
+
+    non_object_methods!(DroidFigureLineValue::Other);
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut out = DroidFigureLine {
+            kind: None,
+            id: None,
+            timestamp: None,
+            turn_id: None,
+            answer_message_id: None,
+            figures: None,
+        };
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "type" => out.kind = Some(map.next_value::<ScalarValue>()?),
+                "id" => out.id = Some(map.next_value::<ScalarValue>()?),
+                "timestamp" => out.timestamp = Some(map.next_value::<ScalarValue>()?),
+                "turnId" => out.turn_id = Some(map.next_value::<ScalarValue>()?),
+                "answerMessageId" => out.answer_message_id = Some(map.next_value::<ScalarValue>()?),
+                "figures" => out.figures = Some(map.next_value::<DroidFiguresValue>()?),
+                _ => {
+                    map.next_value::<ValidatedIgnoredAny>()?;
+                }
+            }
+        }
+        Ok(DroidFigureLineValue::Object(out))
+    }
+}
+
+fn droid_scalar_string(value: &Option<ScalarValue>) -> Option<String> {
+    scalar_string(value).filter(|s| !s.is_empty())
+}
+
+fn droid_scalar_timestamp(value: &Option<ScalarValue>) -> Option<String> {
+    value
+        .as_ref()
+        .and_then(|v| parse_timestamp_to_iso(&scalar_json(v)))
+}
+
 impl StampParts {
-    fn from_value(value: &Value) -> Self {
+    fn from_figure_line(value: &DroidFigureLineValue) -> Self {
+        let DroidFigureLineValue::Object(value) = value else {
+            return Self {
+                kind: None,
+                id: None,
+                timestamp: None,
+                turn_id: None,
+                answer_message_id: None,
+            };
+        };
         Self {
-            kind: value.get("type").and_then(non_empty_string),
-            id: value.get("id").and_then(non_empty_string),
-            timestamp: value.get("timestamp").and_then(parse_timestamp_to_iso),
-            turn_id: value.get("turnId").and_then(non_empty_string),
-            answer_message_id: value.get("answerMessageId").and_then(non_empty_string),
+            kind: droid_scalar_string(&value.kind),
+            id: droid_scalar_string(&value.id),
+            timestamp: droid_scalar_timestamp(&value.timestamp),
+            turn_id: droid_scalar_string(&value.turn_id),
+            answer_message_id: droid_scalar_string(&value.answer_message_id),
         }
     }
 }
@@ -397,19 +784,26 @@ fn scan_jsonl_for_figures(
         }
         let line_no = idx + 1;
         if line.contains(TURN_FIGURES_MARKER) {
-            match serde_json::from_str::<Value>(line) {
+            match serde_json::from_str::<DroidFigureLineValue>(line) {
                 Ok(value) => {
-                    if value.get("type").and_then(Value::as_str) == Some("agent_turn_figures") {
+                    if matches!(
+                        &value,
+                        DroidFigureLineValue::Object(line)
+                            if scalar_string(&line.kind).as_deref() == Some("agent_turn_figures")
+                    ) {
+                        let DroidFigureLineValue::Object(value) = value else {
+                            unreachable!()
+                        };
                         let fig_idx = figures.len();
                         let prev_ts = last_ts.clone();
                         if prev_ts.is_none() {
                             pending_next_ts.push(fig_idx);
                         }
-                        let turn_id = value.get("turnId").and_then(non_empty_string);
+                        let turn_id = droid_scalar_string(&value.turn_id);
                         let outcome = turn_id
                             .as_ref()
                             .and_then(|tid| outcomes_by_turn.remove(tid));
-                        let explicit_ts = value.get("timestamp").and_then(parse_timestamp_to_iso);
+                        let explicit_ts = droid_scalar_timestamp(&value.timestamp);
                         figures.push(RawFigure {
                             line_no,
                             value,
@@ -426,7 +820,7 @@ fn scan_jsonl_for_figures(
                         continue;
                     }
                     record_stamp(
-                        StampParts::from_value(&value),
+                        StampParts::from_figure_line(&value),
                         &mut msg_ts_by_id,
                         &mut outcomes_by_turn,
                         &mut last_ts,
@@ -459,7 +853,7 @@ fn scan_jsonl_for_figures(
 }
 
 fn resolve_figure_timestamp(fig: &RawFigure, parsed: &ParsedJsonl, fallback_ts: &str) -> String {
-    if let Some(ts) = fig.value.get("timestamp").and_then(parse_timestamp_to_iso) {
+    if let Some(ts) = droid_scalar_timestamp(&fig.value.timestamp) {
         return ts;
     }
     let outcome = fig.outcome.as_ref();
@@ -507,17 +901,23 @@ fn parse_figure_events(
     let mut emitted_message_ids: HashSet<String> = HashSet::new();
 
     for fig in &parsed.figures {
-        let Some(figures_obj) = fig.value.get("figures").filter(|v| is_record(v)) else {
-            skip_malformed_figure(ctx.jsonl_path, fig.line_no, skipped, warnings);
-            continue;
+        let figures_obj = match fig.value.figures.as_ref() {
+            Some(DroidFiguresValue::Object(figures)) => figures,
+            _ => {
+                skip_malformed_figure(ctx.jsonl_path, fig.line_no, skipped, warnings);
+                continue;
+            }
         };
-        let Some(token_usage) = figures_obj.get("tokenUsage").filter(|v| is_record(v)) else {
-            skip_malformed_figure(ctx.jsonl_path, fig.line_no, skipped, warnings);
-            continue;
+        let token_usage = match figures_obj.token_usage.as_ref() {
+            Some(DroidTokenUsageValue::Object(token_usage)) => token_usage,
+            _ => {
+                skip_malformed_figure(ctx.jsonl_path, fig.line_no, skipped, warnings);
+                continue;
+            }
         };
 
-        let payload = match token_usage.get("byModel") {
-            Some(Value::Object(map)) if !map.is_empty() => {
+        let payload = match token_usage.by_model.as_ref() {
+            Some(DroidByModelValue::Object(map)) if !map.is_empty() => {
                 let mut keys: Vec<&String> = map.keys().collect();
                 keys.sort();
                 let mut per_model: Vec<(&str, TokenCounts, Option<u64>)> =
@@ -525,14 +925,15 @@ fn parse_figure_events(
                 let mut malformed = false;
                 for raw_model in keys {
                     let entry = &map[raw_model];
-                    let Some(tokens) = parse_strict_tokens(entry) else {
+                    let DroidModelEntryValue::Object(cells) = entry else {
                         malformed = true;
                         break;
                     };
-                    let calls = entry
-                        .get("modelCalls")
-                        .and_then(|v| required_cell(Some(v)))
-                        .filter(|&c| c > 0);
+                    let Some(tokens) = strict_tokens_cells(cells) else {
+                        malformed = true;
+                        break;
+                    };
+                    let calls = required_cell_value(cells.model_calls.as_ref()).filter(|&c| c > 0);
                     per_model.push((raw_model.as_str(), tokens, calls));
                 }
                 if malformed {
@@ -541,24 +942,20 @@ fn parse_figure_events(
                 }
                 FigurePayload::Models(per_model)
             }
-            None | Some(Value::Null) | Some(Value::Object(_)) => {
-                let Some(tokens) = parse_strict_tokens(token_usage) else {
+            None | Some(DroidByModelValue::Null) | Some(DroidByModelValue::Object(_)) => {
+                let Some(tokens) = strict_tokens_cells(&token_usage.cells) else {
                     skip_malformed_figure(ctx.jsonl_path, fig.line_no, skipped, warnings);
                     continue;
                 };
                 FigurePayload::Single(tokens)
             }
-            Some(_) => {
+            Some(DroidByModelValue::Other) => {
                 skip_malformed_figure(ctx.jsonl_path, fig.line_no, skipped, warnings);
                 continue;
             }
         };
 
-        let raw_turn_id = fig
-            .value
-            .get("turnId")
-            .and_then(as_string)
-            .filter(|s| !s.is_empty());
+        let raw_turn_id = droid_scalar_string(&fig.value.turn_id);
         let timestamp = resolve_figure_timestamp(fig, parsed, ctx.fallback_ts);
         let base_turn_key = raw_turn_id.unwrap_or_else(|| format!("line-{}", fig.line_no));
         let mut occurrence = turn_key_counts.get(&base_turn_key).copied().unwrap_or(0) + 1;
@@ -663,6 +1060,204 @@ fn session_start_id_from_jsonl_text(content: &str) -> Option<String> {
     None
 }
 
+struct ParsedEntry {
+    session_id: String,
+    entry: Entry,
+}
+
+fn read_droid_entry(stem: &str, files: &SessionFiles) -> Option<ParsedEntry> {
+    let mut entry_skipped = Vec::new();
+    let mut entry_warnings = Vec::new();
+    let sidecar = files
+        .settings
+        .as_deref()
+        .and_then(|f| parse_sidecar(f, &mut entry_skipped, &mut entry_warnings));
+
+    let jsonl_text =
+        files
+            .jsonl
+            .as_deref()
+            .and_then(|f| match read_text_file(f, MAX_READER_FILE_BYTES) {
+                Some(text) => Some(text),
+                None => {
+                    entry_skipped.push(f.to_owned());
+                    entry_warnings.push(ReaderWarning {
+                        message: format!("skipping unreadable droid transcript {f}\n"),
+                    });
+                    None
+                }
+            });
+
+    let jsonl_session_id = jsonl_text
+        .as_deref()
+        .and_then(session_start_id_from_jsonl_text);
+    let stem_name = file_stem_name(&format!("{stem}.jsonl"));
+    let session_id = sidecar
+        .as_ref()
+        .and_then(|s| s.session_id.clone())
+        .or(jsonl_session_id)
+        .unwrap_or(stem_name);
+
+    let settings_modified = files
+        .settings
+        .as_deref()
+        .and_then(|f| date_parse_ms(&file_mtime_iso(f)));
+    let jsonl_modified = files
+        .jsonl
+        .as_deref()
+        .and_then(|f| date_parse_ms(&file_mtime_iso(f)));
+    let mut modified = sidecar.as_ref().map(|s| s.modified).unwrap_or(0);
+    for file_modified in [settings_modified, jsonl_modified].into_iter().flatten() {
+        modified = modified.max(file_modified);
+    }
+
+    let has_marker = jsonl_text
+        .as_deref()
+        .is_some_and(|t| t.contains(TURN_FIGURES_MARKER));
+    let parsed_jsonl = if has_marker {
+        if let (Some(jp), Some(jt)) = (files.jsonl.as_deref(), jsonl_text.as_deref()) {
+            Some(scan_jsonl_for_figures(
+                jp,
+                jt,
+                &mut entry_skipped,
+                &mut entry_warnings,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let resolved_model = sidecar
+        .as_ref()
+        .and_then(|s| s.model.as_deref())
+        .map(normalize_model)
+        .filter(|m| !m.is_empty())
+        .or_else(|| jsonl_text.as_deref().and_then(model_from_jsonl_text))
+        .unwrap_or_else(|| {
+            provider_model(sidecar.as_ref().and_then(|s| s.provider_lock.as_deref()))
+        });
+
+    let subagent = sidecar.as_ref().is_some_and(|s| s.subagent);
+    let fallback_ts = sidecar
+        .as_ref()
+        .map(|s| s.timestamp.clone())
+        .unwrap_or_else(|| {
+            files
+                .jsonl
+                .as_deref()
+                .map(file_mtime_iso)
+                .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_owned())
+        });
+
+    let mut session_events = Vec::new();
+    let mut sum_fig = TokenCounts::default();
+
+    if let (Some(parsed), Some(jsonl_path)) = (&parsed_jsonl, files.jsonl.as_deref())
+        && !parsed.figures.is_empty()
+    {
+        let fig_ctx = FigureContext {
+            jsonl_path,
+            session_id: &session_id,
+            fallback_model: &resolved_model,
+            fallback_ts: &fallback_ts,
+            subagent,
+        };
+        let (fig_events, fig_sum) =
+            parse_figure_events(&fig_ctx, parsed, &mut entry_skipped, &mut entry_warnings);
+        session_events = fig_events;
+        sum_fig = fig_sum;
+    }
+
+    if let Some(sc) = sidecar.as_ref() {
+        match &sc.tokens {
+            SidecarTokens::Invalid => {
+                if let Some(settings) = files.settings.as_deref() {
+                    entry_skipped.push(settings.to_owned());
+                    entry_warnings.push(ReaderWarning {
+                        message: if session_events.is_empty() {
+                            format!("skipping malformed droid session {settings}\n")
+                        } else {
+                            format!("ignoring malformed droid token usage {settings}\n")
+                        },
+                    });
+                }
+            }
+            SidecarTokens::Missing if session_events.is_empty() => {
+                if let Some(settings) = files.settings.as_deref() {
+                    entry_skipped.push(settings.to_owned());
+                    entry_warnings.push(ReaderWarning {
+                        message: format!("skipping malformed droid session {settings}\n"),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if session_events.is_empty() {
+        if let Some(sc) = sidecar.as_ref()
+            && let SidecarTokens::Valid(tokens) = &sc.tokens
+        {
+            session_events.push(UsageEvent {
+                harness: "droid".to_owned(),
+                timestamp: sc.timestamp.clone(),
+                session_id: session_id.clone(),
+                message_id: session_id.clone(),
+                turn: false,
+                subagent,
+                model: resolved_model,
+                tokens: tokens.clone(),
+                calls: None,
+                cost_usd: None,
+                workspace: None,
+                title: None,
+            });
+        }
+    } else if let Some(sc) = sidecar.as_ref()
+        && let SidecarTokens::Valid(tokens) = &sc.tokens
+    {
+        // Preserve pre-figure cumulative usage (or in-progress unfigured calls)
+        // without double-counting the turns already emitted from agent_turn_figures.
+        let residual = saturating_sub_tokens(tokens, &sum_fig);
+        if has_any_tokens(&residual) {
+            session_events.push(UsageEvent {
+                harness: "droid".to_owned(),
+                timestamp: sc.timestamp.clone(),
+                session_id: session_id.clone(),
+                message_id: format!("{session_id}:residual"),
+                turn: false,
+                subagent,
+                model: resolved_model,
+                tokens: residual,
+                calls: None,
+                cost_usd: None,
+                workspace: None,
+                title: None,
+            });
+        }
+    }
+
+    if files.settings.is_none()
+        && session_events.is_empty()
+        && entry_skipped.is_empty()
+        && entry_warnings.is_empty()
+    {
+        return None;
+    }
+
+    Some(ParsedEntry {
+        session_id,
+        entry: Entry {
+            events: session_events,
+            modified,
+            skipped: entry_skipped,
+            warnings: entry_warnings,
+        },
+    })
+}
+
 /// Read all droid usage events.
 pub fn read_droid(root: &Path) -> ReaderResult {
     let mut by_stem: BTreeMap<String, SessionFiles> = BTreeMap::new();
@@ -676,212 +1271,33 @@ pub fn read_droid(root: &Path) -> ReaderResult {
         }
     }
 
+    let stems: Vec<(String, SessionFiles)> = by_stem.into_iter().collect();
+    let parsed_entries: Vec<ParsedEntry> = map_chunks(&stems, |chunk| {
+        chunk
+            .iter()
+            .filter_map(|(stem, files)| read_droid_entry(stem, files))
+            .collect::<Vec<_>>()
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+
     let mut by_session: HashMap<String, Entry> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut skipped = Vec::new();
     let mut warnings = Vec::new();
 
-    for (stem, files) in by_stem {
-        let mut entry_skipped = Vec::new();
-        let mut entry_warnings = Vec::new();
-        let sidecar = files
-            .settings
-            .as_deref()
-            .and_then(|f| parse_sidecar(f, &mut entry_skipped, &mut entry_warnings));
-
-        let jsonl_text =
-            files
-                .jsonl
-                .as_deref()
-                .and_then(|f| match read_text_file(f, MAX_READER_FILE_BYTES) {
-                    Some(text) => Some(text),
-                    None => {
-                        entry_skipped.push(f.to_owned());
-                        entry_warnings.push(ReaderWarning {
-                            message: format!("skipping unreadable droid transcript {f}\n"),
-                        });
-                        None
-                    }
-                });
-
-        let jsonl_session_id = jsonl_text
-            .as_deref()
-            .and_then(session_start_id_from_jsonl_text);
-        let stem_name = file_stem_name(&format!("{stem}.jsonl"));
-        let session_id = sidecar
-            .as_ref()
-            .and_then(|s| s.session_id.clone())
-            .or(jsonl_session_id)
-            .unwrap_or(stem_name);
-
-        let settings_modified = files
-            .settings
-            .as_deref()
-            .and_then(|f| date_parse_ms(&file_mtime_iso(f)));
-        let jsonl_modified = files
-            .jsonl
-            .as_deref()
-            .and_then(|f| date_parse_ms(&file_mtime_iso(f)));
-        let mut modified = sidecar.as_ref().map(|s| s.modified).unwrap_or(0);
-        for file_modified in [settings_modified, jsonl_modified].into_iter().flatten() {
-            modified = modified.max(file_modified);
-        }
-
-        if let Some(prior) = by_session.get(&session_id)
-            && prior.modified > modified
+    for parsed in parsed_entries {
+        if let Some(prior) = by_session.get(&parsed.session_id)
+            && prior.modified > parsed.entry.modified
         {
             continue;
         }
-
-        let has_marker = jsonl_text
-            .as_deref()
-            .is_some_and(|t| t.contains(TURN_FIGURES_MARKER));
-        let parsed_jsonl = if has_marker {
-            if let (Some(jp), Some(jt)) = (files.jsonl.as_deref(), jsonl_text.as_deref()) {
-                Some(scan_jsonl_for_figures(
-                    jp,
-                    jt,
-                    &mut entry_skipped,
-                    &mut entry_warnings,
-                ))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let resolved_model = sidecar
-            .as_ref()
-            .and_then(|s| s.model.as_deref())
-            .map(normalize_model)
-            .filter(|m| !m.is_empty())
-            .or_else(|| jsonl_text.as_deref().and_then(model_from_jsonl_text))
-            .unwrap_or_else(|| {
-                provider_model(sidecar.as_ref().and_then(|s| s.provider_lock.as_deref()))
-            });
-
-        let subagent = sidecar.as_ref().is_some_and(|s| s.subagent);
-        let fallback_ts = sidecar
-            .as_ref()
-            .map(|s| s.timestamp.clone())
-            .unwrap_or_else(|| {
-                files
-                    .jsonl
-                    .as_deref()
-                    .map(file_mtime_iso)
-                    .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_owned())
-            });
-
-        let mut session_events = Vec::new();
-        let mut sum_fig = TokenCounts::default();
-
-        if let (Some(parsed), Some(jsonl_path)) = (&parsed_jsonl, files.jsonl.as_deref())
-            && !parsed.figures.is_empty()
-        {
-            let fig_ctx = FigureContext {
-                jsonl_path,
-                session_id: &session_id,
-                fallback_model: &resolved_model,
-                fallback_ts: &fallback_ts,
-                subagent,
-            };
-            let (fig_events, fig_sum) =
-                parse_figure_events(&fig_ctx, parsed, &mut entry_skipped, &mut entry_warnings);
-            session_events = fig_events;
-            sum_fig = fig_sum;
-        }
-
-        if let Some(sc) = sidecar.as_ref() {
-            match &sc.tokens {
-                SidecarTokens::Invalid => {
-                    if let Some(settings) = files.settings.as_deref() {
-                        entry_skipped.push(settings.to_owned());
-                        entry_warnings.push(ReaderWarning {
-                            message: if session_events.is_empty() {
-                                format!("skipping malformed droid session {settings}\n")
-                            } else {
-                                format!("ignoring malformed droid token usage {settings}\n")
-                            },
-                        });
-                    }
-                }
-                SidecarTokens::Missing if session_events.is_empty() => {
-                    if let Some(settings) = files.settings.as_deref() {
-                        entry_skipped.push(settings.to_owned());
-                        entry_warnings.push(ReaderWarning {
-                            message: format!("skipping malformed droid session {settings}\n"),
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if session_events.is_empty() {
-            if let Some(sc) = sidecar.as_ref()
-                && let SidecarTokens::Valid(tokens) = &sc.tokens
-            {
-                session_events.push(UsageEvent {
-                    harness: "droid".to_owned(),
-                    timestamp: sc.timestamp.clone(),
-                    session_id: session_id.clone(),
-                    message_id: session_id.clone(),
-                    turn: false,
-                    subagent,
-                    model: resolved_model,
-                    tokens: tokens.clone(),
-                    calls: None,
-                    cost_usd: None,
-                    workspace: None,
-                    title: None,
-                });
-            }
-        } else if let Some(sc) = sidecar.as_ref()
-            && let SidecarTokens::Valid(tokens) = &sc.tokens
-        {
-            // Preserve pre-figure cumulative usage (or in-progress unfigured calls)
-            // without double-counting the turns already emitted from agent_turn_figures.
-            let residual = saturating_sub_tokens(tokens, &sum_fig);
-            if has_any_tokens(&residual) {
-                session_events.push(UsageEvent {
-                    harness: "droid".to_owned(),
-                    timestamp: sc.timestamp.clone(),
-                    session_id: session_id.clone(),
-                    message_id: format!("{session_id}:residual"),
-                    turn: false,
-                    subagent,
-                    model: resolved_model,
-                    tokens: residual,
-                    calls: None,
-                    cost_usd: None,
-                    workspace: None,
-                    title: None,
-                });
-            }
-        }
-
-        if files.settings.is_none()
-            && session_events.is_empty()
-            && entry_skipped.is_empty()
-            && entry_warnings.is_empty()
-        {
-            continue;
-        }
-
         if by_session
-            .insert(
-                session_id.clone(),
-                Entry {
-                    events: session_events,
-                    modified,
-                    skipped: entry_skipped,
-                    warnings: entry_warnings,
-                },
-            )
+            .insert(parsed.session_id.clone(), parsed.entry)
             .is_none()
         {
-            order.push(session_id);
+            order.push(parsed.session_id);
         }
     }
 

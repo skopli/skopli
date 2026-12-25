@@ -24,6 +24,10 @@ impl Reader for FxReader {
     fn read(&self, ctx: &ReaderContext) -> ReaderResult {
         read_fx(&fx_sessions_dir(ctx.home()))
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        vec![fx_sessions_dir(ctx.home())]
+    }
 }
 
 const HARNESS: &str = "fx";

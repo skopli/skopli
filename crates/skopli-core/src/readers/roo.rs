@@ -19,6 +19,10 @@ impl Reader for RooReader {
         let roots = roo_task_roots(ctx.env("APPDATA"), ctx.home());
         read_roo(&roots)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        roo_task_roots(ctx.env("APPDATA"), ctx.home())
+    }
 }
 
 /// Resolve the roo VS Code task roots.

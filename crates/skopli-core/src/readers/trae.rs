@@ -43,6 +43,11 @@ impl Reader for TraeReader {
             None => ReaderResult::default(),
         }
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        ctx.cwd()
+            .map_or_else(Vec::new, |cwd| vec![trae_trajectories_root(cwd)])
+    }
 }
 
 const HARNESS: &str = "trae";

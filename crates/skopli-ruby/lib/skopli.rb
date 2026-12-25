@@ -44,17 +44,19 @@ module Skopli
   #
   # `since`/`until` are date (`YYYY-MM-DD`, UTC midnight) or ISO strings; `tz` is
   # an IANA timezone for day bucketing (defaults to UTC); `subagents` is
-  # `:exclude` to drop subagent events. `harnesses` is an Array of harness names
+  # `:exclude` to drop subagent events; `cache` enables the persistent usage
+  # cache (`true` for the platform directory, or a path/`{"dir" => ...}`). `harnesses` is an Array of harness names
   # (Strings or Symbols like `:claude`). Returns a ReadUsageResult
   # (`events`, `diagnostics`, `skipped`).
   def read_usage(home: nil, env: nil, harnesses: nil, since: nil, until_: nil,
-                 tz: nil, subagents: nil)
+                 tz: nil, subagents: nil, cache: nil)
     opts = resolve_context(home, env)
     opts["harnesses"] = harnesses.map(&:to_s) unless harnesses.nil?
     opts["since"] = since unless since.nil?
     opts["until"] = until_ unless until_.nil?
     opts["tz"] = tz unless tz.nil?
     opts["subagents"] = subagents.to_s unless subagents.nil?
+    opts["cache"] = cache unless cache.nil?
     raw = Errors.translate { native_read_usage(JSON.generate(opts)) }
     ReadUsageResult.from_wire(JSON.parse(raw))
   end

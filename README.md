@@ -181,6 +181,7 @@ const { events, diagnostics, skipped } = await readUsage({
   until: "2026-09-01", // exclusive upper bound
   tz: "America/Los_Angeles", // timezone for date-only bounds; default: system timezone
   subagents: "include", // "include" (default) | "exclude"
+  cache: true, // opt-in persistent usage cache; { dir: "/custom/cache" } chooses it explicitly
   home: "/custom/home", // optional PathResolver injection
   env: { CLAUDE_CONFIG_DIR: "/synced/claude" },
 });
@@ -191,6 +192,12 @@ Full ISO timestamps are used exactly as given.
 This keeps filters and day rollups consistent west of UTC: with `tz: "America/Los_Angeles"`, `since: "2026-08-01"` excludes an event at `2026-08-01T00:30Z` (17:30 on Jul 31 in Los Angeles), so a day rollup in that timezone never shows a `"2026-07-31"` row.
 The Rust core buckets day rollups in `tz` for every facade (IANA zones, including DST transitions and half-hour offsets), so this holds identically across all SDKs.
 An unknown zone name falls back to UTC.
+
+`cache` is off by default.
+When enabled, Skopli persists per-harness read envelopes and per-file parser results in a user-private cache directory.
+Unchanged harnesses reuse the exact serialized envelope after validating source file metadata and bounded content samples.
+When a source file changes, unchanged sibling files can still reuse their parser results, so active log growth does not force every transcript to be parsed again.
+Cache corruption, cache I/O failure, or an ordinary source-tree change falls back to a fresh read; caching never changes the returned events, diagnostics, or skipped paths.
 
 Every event carries harness, timestamp (ISO), sessionId, messageId, turn flag, `subagent` flag, model name, token counts (input, output, cacheRead, cacheWrite, optional cacheWrite1h, and reasoning), and an optional `calls` count for sources that aggregate multiple model calls per record.
 `cacheWrite1h` is the 1h-TTL portion of the `cacheWrite` total when the source reports the split.

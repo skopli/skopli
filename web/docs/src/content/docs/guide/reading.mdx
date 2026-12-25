@@ -25,6 +25,7 @@ const { events, diagnostics, skipped } = await readUsage({
   until: "2026-08-31", // ISO date or Date; events at or after are dropped
   tz: "Europe/London", // IANA zone for date-only bounds; default: system
   subagents: "include", // or "exclude"
+  cache: true, // opt-in persistent cache
 });
 ```
 
@@ -38,6 +39,7 @@ result = skopli.read_usage(
     until="2026-08-31",
     tz="Europe/London",
     subagents="include",
+    cache=True,
 )
 events, diagnostics, skipped = result.events, result.diagnostics, result.skipped
 ```
@@ -55,6 +57,7 @@ let opts = serde_json::json!({
     "until": "2026-08-31",
     "tz": "Europe/London",
     "subagents": "include",
+    "cache": true,
 });
 let result = read_usage(&parse_read_options(&opts)?);
 let events = &result["events"];
@@ -69,7 +72,8 @@ result = Skopli.read_usage(
   since: "2026-08-01",
   until_: "2026-08-31",
   tz: "Europe/London",
-  subagents: "include"
+  subagents: "include",
+  cache: true
 )
 events = result.events
 diagnostics = result.diagnostics
@@ -85,6 +89,7 @@ ReadUsageOptions opts = ReadUsageOptions.builder()
     .until("2026-08-31")
     .tz("Europe/London")
     .excludeSubagents(false)
+    .cache()
     .build();
 ReadUsageResult result = Skopli.readUsage(opts);
 List<UsageEvent> events = result.events();
@@ -101,6 +106,7 @@ var opts = new ReadUsageOptions
     Until = "2026-08-31",
     Tz = "Europe/London",
     Subagents = SubagentMode.Include,
+    Cache = new UsageCache(),
 };
 ReadUsageResult result = SkopliClient.ReadUsage(opts);
 IReadOnlyList<UsageEvent> events = result.Events;
@@ -116,6 +122,7 @@ result, err := skopli.ReadUsage(skopli.ReadUsageOptions{
 	Until:     "2026-08-31",
 	TZ:        "Europe/London",
 	Subagents: "include",
+	Cache:     &skopli.UsageCache{},
 })
 if err != nil {
 	return err
@@ -132,7 +139,8 @@ let result = try Skopli.readUsage(options: ReadUsageOptions(
     since: "2026-08-01",
     until: "2026-08-31",
     tz: "Europe/London",
-    subagents: "include"
+    subagents: "include",
+    cache: UsageCache()
 ))
 let events = result.events
 ```
@@ -144,7 +152,7 @@ let events = result.events
 const char *opts =
     "{\"harnesses\":[\"claude\",\"codex\"],"
     "\"since\":\"2026-08-01\",\"until\":\"2026-08-31\","
-    "\"tz\":\"Europe/London\",\"subagents\":\"include\"}";
+    "\"tz\":\"Europe/London\",\"subagents\":\"include\",\"cache\":true}";
 AgBuf out = {0};
 if (ag_read_usage(opts, strlen(opts), &out) != AG_STATUS_OK)
   return 1;
@@ -156,6 +164,15 @@ ag_buf_free(out);
 </Tabs>
 
 `home` and `env` override where the resolver looks, which matters for tests and for reading another user's exported state.
+
+### Persistent cache
+
+`cache` is off by default.
+Pass `true` for the platform cache directory, or pass a directory explicitly (`{ dir: "/custom/cache" }` in TypeScript and JSON-shaped facades).
+Unchanged harnesses reuse their exact serialized read envelope after source file metadata and bounded content samples match.
+When one source file changes, unchanged sibling files can reuse their per-file parser results where the reader is file-independent.
+Cache corruption, cache I/O failure, or an ordinary source-tree change falls back to a fresh read.
+Caching never changes the returned events, diagnostics, or skipped paths.
 
 ### Date bounds
 

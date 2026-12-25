@@ -22,6 +22,10 @@ impl Reader for CodexReader {
         let root = codex_root(ctx.env("CODEX_HOME"), ctx.home());
         read_codex(&root)
     }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        vec![codex_root(ctx.env("CODEX_HOME"), ctx.home())]
+    }
 }
 
 /// Resolve the codex data root. `CODEX_HOME` override wins, else `~/.codex`.

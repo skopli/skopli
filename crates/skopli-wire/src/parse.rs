@@ -16,6 +16,53 @@ use skopli_core::types::{TokenCounts, UsageEvent};
 /// explicit `cwd` in the options wins (test injection), otherwise it defaults to
 /// the process working directory; when neither is available the context carries
 /// no working directory and project-local readers yield nothing.
+fn default_usage_cache_dir(home: &str) -> std::path::PathBuf {
+    let home = std::path::PathBuf::from(home);
+    if cfg!(windows) {
+        home.join("AppData")
+            .join("Local")
+            .join("skopli")
+            .join("cache")
+            .join("usage")
+    } else if cfg!(target_os = "macos") {
+        home.join("Library")
+            .join("Caches")
+            .join("skopli")
+            .join("usage")
+    } else {
+        home.join(".cache").join("skopli").join("usage")
+    }
+}
+
+/// Parse the opt-in persistent usage cache shape. `cache: true` uses the
+/// platform cache under the resolved home; `cache: {"dir": path}` chooses an
+/// explicit directory, and `cache: false` disables it. A bare string is treated
+/// as a directory for direct-core callers.
+pub fn usage_cache_dir(opts: &Value) -> Option<std::path::PathBuf> {
+    let home = opts
+        .get("home")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(home_dir);
+    let value = opts.get("cache")?;
+    match value {
+        Value::Bool(true) => Some(default_usage_cache_dir(&home)),
+        Value::Bool(false) | Value::Null => None,
+        Value::String(dir) if !dir.is_empty() => Some(std::path::PathBuf::from(dir)),
+        Value::Object(map) => {
+            if map.get("enabled").and_then(Value::as_bool) == Some(false) {
+                return None;
+            }
+            map.get("dir")
+                .and_then(Value::as_str)
+                .filter(|dir| !dir.is_empty())
+                .map(std::path::PathBuf::from)
+                .or_else(|| Some(default_usage_cache_dir(&home)))
+        }
+        _ => None,
+    }
+}
+
 pub fn context_from_options(opts: &Value) -> ReaderContext {
     let home = opts
         .get("home")
@@ -39,6 +86,9 @@ pub fn context_from_options(opts: &Value) -> ReaderContext {
         .or_else(|| std::env::current_dir().ok());
     if let Some(cwd) = cwd {
         ctx = ctx.with_cwd(cwd);
+    }
+    if let Some(dir) = usage_cache_dir(opts) {
+        ctx = ctx.with_usage_cache_dir(dir);
     }
     ctx
 }

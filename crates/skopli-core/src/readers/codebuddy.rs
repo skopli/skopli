@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use super::claude::read_claude_transcripts;
+use super::claude::read_claude_transcripts_cached;
 use super::reader::{Reader, ReaderContext};
 use super::shared::ReaderResult;
 
@@ -19,7 +19,11 @@ impl Reader for CodebuddyReader {
 
     fn read(&self, ctx: &ReaderContext) -> ReaderResult {
         let roots = codebuddy_roots(ctx.env("CODEBUDDY_CONFIG_DIR"), ctx.home());
-        read_claude_transcripts(&roots, "codebuddy")
+        read_claude_transcripts_cached(&roots, "codebuddy", ctx.usage_cache_dir())
+    }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        codebuddy_roots(ctx.env("CODEBUDDY_CONFIG_DIR"), ctx.home())
     }
 }
 
@@ -37,6 +41,7 @@ pub fn codebuddy_roots(config_dir: Option<&str>, home: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::readers::claude::read_claude_transcripts;
     use crate::readers::shared::test_home;
 
     #[test]

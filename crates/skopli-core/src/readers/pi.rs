@@ -7,7 +7,7 @@ use serde_json::Value;
 use super::reader::{Reader, ReaderContext};
 use super::shared::{
     ByteLines, ReaderResult, ReaderWarning, as_string, file_mtime_iso, finite_number, list_files,
-    non_object_methods, read_chunked,
+    non_object_methods, read_files_chunked_cached,
 };
 use crate::types::{TokenCounts, UsageEvent, ValidatedIgnoredAny};
 
@@ -21,7 +21,11 @@ impl Reader for PiReader {
 
     fn read(&self, ctx: &ReaderContext) -> ReaderResult {
         let root = pi_sessions_root(ctx.env("PI_AGENT_DIR"), ctx.home());
-        read_pi_root(&root, "pi")
+        read_pi_root_cached(&root, "pi", ctx.usage_cache_dir())
+    }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        vec![pi_sessions_root(ctx.env("PI_AGENT_DIR"), ctx.home())]
     }
 }
 
@@ -35,7 +39,11 @@ impl Reader for OmpReader {
 
     fn read(&self, ctx: &ReaderContext) -> ReaderResult {
         let root = omp_sessions_root(ctx.home());
-        read_pi_root(&root, "omp")
+        read_pi_root_cached(&root, "omp", ctx.usage_cache_dir())
+    }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        vec![omp_sessions_root(ctx.home())]
     }
 }
 
@@ -56,7 +64,15 @@ impl Reader for PrimeReader {
             ctx.env("PRIME_AGENT_CODING_AGENT_DIR"),
             ctx.home(),
         );
-        read_pi_roots(&roots, "prime")
+        read_pi_roots_cached(&roots, "prime", ctx.usage_cache_dir())
+    }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        prime_sessions_roots(
+            ctx.env("PRIME_AGENT_SESSION_DIR"),
+            ctx.env("PRIME_AGENT_CODING_AGENT_DIR"),
+            ctx.home(),
+        )
     }
 }
 
@@ -78,7 +94,16 @@ impl Reader for GajaeReader {
             ctx.env("XDG_STATE_HOME"),
             ctx.home(),
         );
-        read_pi_roots(&roots, "gajae")
+        read_pi_roots_cached(&roots, "gajae", ctx.usage_cache_dir())
+    }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        gajae_sessions_roots(
+            ctx.env("GJC_CODING_AGENT_DIR"),
+            ctx.env("GJC_CONFIG_DIR"),
+            ctx.env("XDG_STATE_HOME"),
+            ctx.home(),
+        )
     }
 }
 
@@ -93,7 +118,11 @@ impl Reader for KimchiReader {
 
     fn read(&self, ctx: &ReaderContext) -> ReaderResult {
         let roots = kimchi_sessions_roots(ctx.env("KIMCHI_CODING_AGENT_DIR"), ctx.home());
-        read_pi_roots(&roots, "kimchi")
+        read_pi_roots_cached(&roots, "kimchi", ctx.usage_cache_dir())
+    }
+
+    fn cache_roots(&self, ctx: &ReaderContext) -> Vec<PathBuf> {
+        kimchi_sessions_roots(ctx.env("KIMCHI_CODING_AGENT_DIR"), ctx.home())
     }
 }
 
@@ -174,6 +203,14 @@ pub fn kimchi_sessions_roots(agent_dir: Option<&str>, home: &Path) -> Vec<PathBu
 /// Read pi-family usage events from several sessions roots into one result,
 /// deduplicating by message id across every root.
 pub fn read_pi_roots(roots: &[PathBuf], harness: &str) -> ReaderResult {
+    read_pi_roots_cached(roots, harness, None)
+}
+
+pub fn read_pi_roots_cached(
+    roots: &[PathBuf],
+    harness: &str,
+    cache_dir: Option<&Path>,
+) -> ReaderResult {
     let mut events: Vec<UsageEvent> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     let mut warnings: Vec<ReaderWarning> = Vec::new();
@@ -186,6 +223,7 @@ pub fn read_pi_roots(roots: &[PathBuf], harness: &str) -> ReaderResult {
             &mut skipped,
             &mut warnings,
             &mut seen,
+            cache_dir,
         );
     }
     ReaderResult {
@@ -197,6 +235,10 @@ pub fn read_pi_roots(roots: &[PathBuf], harness: &str) -> ReaderResult {
 
 /// Read pi/omp usage events from a sessions root.
 pub fn read_pi_root(root: &Path, harness: &str) -> ReaderResult {
+    read_pi_root_cached(root, harness, None)
+}
+
+pub fn read_pi_root_cached(root: &Path, harness: &str, cache_dir: Option<&Path>) -> ReaderResult {
     let mut events: Vec<UsageEvent> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     let mut warnings: Vec<ReaderWarning> = Vec::new();
@@ -208,6 +250,7 @@ pub fn read_pi_root(root: &Path, harness: &str) -> ReaderResult {
         &mut skipped,
         &mut warnings,
         &mut seen,
+        cache_dir,
     );
     ReaderResult {
         events,
@@ -225,9 +268,10 @@ fn read_pi_root_into(
     skipped: &mut Vec<String>,
     warnings: &mut Vec<ReaderWarning>,
     seen: &mut HashSet<String>,
+    cache_dir: Option<&Path>,
 ) {
     let files = list_files(root, |name| name.ends_with(".jsonl"));
-    let part = read_chunked(&files, |file, skipped, warnings| {
+    let part = read_files_chunked_cached(&files, harness, cache_dir, |file, skipped, warnings| {
         read_pi_file(file, harness, skipped, warnings)
     });
     skipped.extend(part.skipped);

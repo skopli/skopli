@@ -14,8 +14,18 @@ public struct Options: Codable, Sendable, Equatable {
     }
 }
 
+/// Configures the opt-in persistent usage cache. An empty value enables the
+/// platform default directory; `dir` chooses one explicitly.
+public struct UsageCache: Codable, Sendable, Equatable {
+    public var dir: String?
+
+    public init(dir: String? = nil) {
+        self.dir = dir
+    }
+}
+
 /// Drives `readUsage`: which harnesses, the since/until window, the timezone for
-/// date bounds, and subagent handling. Encodes flat (home/env alongside the read
+/// date bounds, subagent handling, and optional persistent caching. Encodes flat (home/env alongside the read
 /// filters) to match the capi's single options object.
 public struct ReadUsageOptions: Codable, Sendable, Equatable {
     public var home: String?
@@ -31,6 +41,8 @@ public struct ReadUsageOptions: Codable, Sendable, Equatable {
     public var tz: String?
     /// Set to "exclude" to drop subagent events.
     public var subagents: String?
+    /// Non-nil enables the persistent usage cache.
+    public var cache: UsageCache?
 
     public init(
         home: String? = nil,
@@ -39,7 +51,8 @@ public struct ReadUsageOptions: Codable, Sendable, Equatable {
         since: String? = nil,
         until: String? = nil,
         tz: String? = nil,
-        subagents: String? = nil
+        subagents: String? = nil,
+        cache: UsageCache? = nil
     ) {
         self.home = home
         self.env = env
@@ -48,6 +61,7 @@ public struct ReadUsageOptions: Codable, Sendable, Equatable {
         self.until = until
         self.tz = tz
         self.subagents = subagents
+        self.cache = cache
     }
 }
 

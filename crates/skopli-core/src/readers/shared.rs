@@ -123,6 +123,40 @@ pub fn read_chunked<T: Sync>(
     out
 }
 
+/// Read file paths with per-file persistent caching and the same deterministic
+/// chunk merge order as [`read_chunked`]. The `namespace` must identify the
+/// parser whose output is cached; parsers may share files only when their wire
+/// output is identical.
+pub fn read_files_chunked_cached(
+    items: &[String],
+    namespace: &str,
+    cache_dir: Option<&std::path::Path>,
+    read: impl Fn(&str, &mut Vec<String>, &mut Vec<ReaderWarning>) -> Vec<UsageEvent> + Sync,
+) -> ReaderResult {
+    let parts = map_chunks(items, |chunk| {
+        let mut part = ReaderResult::default();
+        for file in chunk {
+            let file_result =
+                super::cache::read_source_file_with_cache(file, namespace, cache_dir, || {
+                    let mut result = ReaderResult::default();
+                    result.events = read(file, &mut result.skipped, &mut result.warnings);
+                    result
+                });
+            part.events.extend(file_result.events);
+            part.skipped.extend(file_result.skipped);
+            part.warnings.extend(file_result.warnings);
+        }
+        part
+    });
+    let mut out = ReaderResult::default();
+    for part in parts {
+        out.events.extend(part.events);
+        out.skipped.extend(part.skipped);
+        out.warnings.extend(part.warnings);
+    }
+    out
+}
+
 /// Streaming newline splitter that returns borrowed line bytes without copying
 /// each record into a fresh string. The buffer is compacted only when more
 /// input is needed, so ordinary lines are read once and scanned in place.

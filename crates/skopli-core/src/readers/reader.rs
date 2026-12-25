@@ -12,6 +12,7 @@ pub struct ReaderContext {
     home: PathBuf,
     env: BTreeMap<String, String>,
     cwd: Option<PathBuf>,
+    usage_cache_dir: Option<PathBuf>,
 }
 
 impl ReaderContext {
@@ -26,6 +27,7 @@ impl ReaderContext {
             home: home.into(),
             env: BTreeMap::new(),
             cwd: None,
+            usage_cache_dir: None,
         }
     }
 
@@ -44,6 +46,12 @@ impl ReaderContext {
         self
     }
 
+    /// Opt into the persistent usage cache at this directory.
+    pub fn with_usage_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.usage_cache_dir = Some(dir.into());
+        self
+    }
+
     /// The home directory.
     pub fn home(&self) -> &Path {
         &self.home
@@ -54,6 +62,11 @@ impl ReaderContext {
     /// "no data reachable" rather than an error.
     pub fn cwd(&self) -> Option<&Path> {
         self.cwd.as_deref()
+    }
+
+    /// The opt-in persistent usage cache directory, when configured.
+    pub fn usage_cache_dir(&self) -> Option<&Path> {
+        self.usage_cache_dir.as_deref()
     }
 
     /// Look up an environment variable. An empty-string value is treated as
@@ -82,6 +95,13 @@ pub trait Reader {
 
     /// Read all usage events reachable from the roots the context resolves.
     fn read(&self, ctx: &ReaderContext) -> ReaderResult;
+
+    /// Source files or directories that fully determine this reader's output.
+    /// Persistent caching is enabled only for readers that override this. The
+    /// default is conservative: no declared roots means no cache.
+    fn cache_roots(&self, _ctx: &ReaderContext) -> Vec<PathBuf> {
+        Vec::new()
+    }
 
     /// Whether this reader can serve the case rooted at `input_dir`. Multi-lane
     /// harnesses (e.g. opencode ships a JSON lane and a SQLite lane) override
