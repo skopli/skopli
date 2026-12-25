@@ -1344,6 +1344,7 @@ name = "skopli-core"
 version = "0.1.0"
 dependencies = [
  "jiff",
+ "memchr",
  "rusqlite",
  "ruzstd",
  "serde",
@@ -1381,6 +1382,7 @@ name = "skopli-wire"
 version = "0.1.0"
 dependencies = [
  "jiff",
+ "serde",
  "serde_json",
  "skopli-core",
 ]

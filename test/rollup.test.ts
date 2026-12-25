@@ -17,6 +17,18 @@ function event(overrides: Partial<UsageEvent>): UsageEvent {
 }
 
 describe("rollup", () => {
+  it("keeps wire-shape validation errors stable", () => {
+    expect(() => rollup({} as unknown as UsageEvent[], { by: "model" })).toThrow(
+      "events must be a JSON array",
+    );
+    expect(() => rollup([1] as unknown as UsageEvent[], { by: "model" })).toThrow(
+      "each event must be an object",
+    );
+    expect(() =>
+      rollup([{ harness: "claude" }] as unknown as UsageEvent[], { by: "model" }),
+    ).toThrow('event needs "tokens"');
+  });
+
   it("groups by model with sorted keys", () => {
     const rows = rollup(
       [

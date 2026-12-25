@@ -1,13 +1,14 @@
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use super::reader::{Reader, ReaderContext};
 use super::shared::{
-    ReaderResult, ReaderWarning, as_number, as_string, basename, dir_exists, file_mtime_iso,
-    is_record, list_files, number_text, read_jsonl_lines,
+    ByteLines, ReaderResult, ReaderWarning, as_number, as_string, basename, dir_exists,
+    file_mtime_iso, list_files, map_chunks, non_object_methods, number_text,
 };
-use crate::types::{TokenCounts, UsageEvent};
+use crate::types::{TokenCounts, UsageEvent, ValidatedIgnoredAny};
 
 /// The codex reader wired into the harness registry.
 pub struct CodexReader;
@@ -44,29 +45,6 @@ struct RawCounts {
     reasoning: f64,
 }
 
-fn usage_counts(value: &Value) -> Option<RawCounts> {
-    if !is_record(value) {
-        return None;
-    }
-    let raw_input = as_number(&value["input_tokens"]);
-    // codex input_tokens includes cached input; clamp then subtract to keep
-    // input non-cached
-    let cached = as_number(&value["cached_input_tokens"])
-        .max(as_number(&value["cache_read_input_tokens"]))
-        .min(raw_input);
-    // codex input_tokens also includes cache-write tokens (2026-07 protocol
-    // addition); like cache reads they are a disjoint subset of input, so
-    // subtract them too. Absent in older files -> 0.
-    let cache_write = as_number(&value["cache_write_input_tokens"]);
-    Some(RawCounts {
-        input: (raw_input - cached - cache_write).max(0.0),
-        output: as_number(&value["output_tokens"]),
-        cache_read: cached,
-        cache_write,
-        reasoning: as_number(&value["reasoning_output_tokens"]),
-    })
-}
-
 /// codex output_tokens includes reasoning; split the overlap at emission time.
 fn split_reasoning(tokens: RawCounts) -> RawCounts {
     let reasoning = tokens.reasoning.max(0.0).min(tokens.output.max(0.0));
@@ -75,17 +53,6 @@ fn split_reasoning(tokens: RawCounts) -> RawCounts {
         reasoning,
         ..tokens
     }
-}
-
-fn token_count_usage(payload: &Value) -> (Option<RawCounts>, Option<RawCounts>) {
-    let info = match payload.get("info") {
-        Some(i) if is_record(i) => i,
-        _ => payload,
-    };
-    (
-        info.get("total_token_usage").and_then(usage_counts),
-        info.get("last_token_usage").and_then(usage_counts),
-    )
 }
 
 fn is_zero(t: &RawCounts) -> bool {
@@ -122,26 +89,317 @@ fn delta(current: &RawCounts, previous: &RawCounts) -> RawCounts {
     }
 }
 
-fn is_user_input(line: &Value, payload: &Value) -> bool {
-    if line.get("type").and_then(Value::as_str) == Some("event_msg")
-        && payload.get("type").and_then(Value::as_str) == Some("user_message")
+fn value_str(value: &Option<Value>) -> Option<&str> {
+    value.as_ref().and_then(Value::as_str)
+}
+
+fn is_user_input(line: &CodexLine, payload: &CodexPayload) -> bool {
+    if value_str(&line.kind) == Some("event_msg")
+        && value_str(&payload.kind) == Some("user_message")
     {
         return true;
     }
-    if line.get("type").and_then(Value::as_str) == Some("response_item")
-        && payload.get("type").and_then(Value::as_str) == Some("message")
+    if value_str(&line.kind) == Some("response_item") && value_str(&payload.kind) == Some("message")
     {
-        return payload.get("role").and_then(Value::as_str) == Some("user");
+        return value_str(&payload.role) == Some("user");
     }
     false
 }
 
-struct Pending {
-    timestamp: String,
-    index: usize,
-    tokens: RawCounts,
-    turn: bool,
-    model: String,
+fn token_count_payload_usage(payload: &CodexPayload) -> (Option<RawCounts>, Option<RawCounts>) {
+    let (total, last) = match &payload.info {
+        Some(TokenInfoValue::Object {
+            total_token_usage,
+            last_token_usage,
+        }) => (total_token_usage, last_token_usage),
+        _ => (&payload.total_token_usage, &payload.last_token_usage),
+    };
+    let counts = |value: &Option<TokenUsageValue>| match value {
+        Some(TokenUsageValue::Counts(counts)) => Some(*counts),
+        _ => None,
+    };
+    (counts(total), counts(last))
+}
+
+enum TokenUsageValue {
+    Counts(RawCounts),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for TokenUsageValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(TokenUsageVisitor)
+    }
+}
+
+struct TokenUsageVisitor;
+
+impl<'de> serde::de::Visitor<'de> for TokenUsageVisitor {
+    type Value = TokenUsageValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("token usage")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut input_tokens = None;
+        let mut cached_input_tokens = None;
+        let mut cache_read_input_tokens = None;
+        let mut cache_write_input_tokens = None;
+        let mut output_tokens = None;
+        let mut reasoning_output_tokens = None;
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "input_tokens" => input_tokens = Some(map.next_value::<Value>()?),
+                "cached_input_tokens" => cached_input_tokens = Some(map.next_value::<Value>()?),
+                "cache_read_input_tokens" => {
+                    cache_read_input_tokens = Some(map.next_value::<Value>()?)
+                }
+                "cache_write_input_tokens" => {
+                    cache_write_input_tokens = Some(map.next_value::<Value>()?)
+                }
+                "output_tokens" => output_tokens = Some(map.next_value::<Value>()?),
+                "reasoning_output_tokens" => {
+                    reasoning_output_tokens = Some(map.next_value::<Value>()?)
+                }
+                _ => {
+                    map.next_value::<ValidatedIgnoredAny>()?;
+                }
+            }
+        }
+        let number = |value: &Option<Value>| value.as_ref().map_or(0.0, as_number);
+        let raw_input = number(&input_tokens);
+        let cached = number(&cached_input_tokens)
+            .max(number(&cache_read_input_tokens))
+            .min(raw_input);
+        let cache_write = number(&cache_write_input_tokens);
+        Ok(TokenUsageValue::Counts(RawCounts {
+            input: (raw_input - cached - cache_write).max(0.0),
+            output: number(&output_tokens),
+            cache_read: cached,
+            cache_write,
+            reasoning: number(&reasoning_output_tokens),
+        }))
+    }
+
+    non_object_methods!(TokenUsageValue::Other);
+}
+
+enum LineValue {
+    Object(CodexLine),
+    NonObject,
+}
+
+impl<'de> serde::Deserialize<'de> for LineValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(LineVisitor)
+    }
+}
+
+struct LineVisitor;
+
+impl<'de> serde::de::Visitor<'de> for LineVisitor {
+    type Value = LineValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a rollout line")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut line = CodexLine::default();
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "type" => line.kind = Some(map.next_value::<Value>()?),
+                "timestamp" => line.timestamp = Some(map.next_value::<Value>()?),
+                "payload" => line.payload = Some(map.next_value::<PayloadValue>()?),
+                _ => {
+                    map.next_value::<ValidatedIgnoredAny>()?;
+                }
+            }
+        }
+        Ok(LineValue::Object(line))
+    }
+
+    non_object_methods!(LineValue::NonObject);
+}
+
+#[derive(Default)]
+struct CodexLine {
+    kind: Option<Value>,
+    timestamp: Option<Value>,
+    payload: Option<PayloadValue>,
+}
+
+enum PayloadValue {
+    Object(CodexPayload),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for PayloadValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(PayloadVisitor)
+    }
+}
+
+struct PayloadVisitor;
+
+impl<'de> serde::de::Visitor<'de> for PayloadVisitor {
+    type Value = PayloadValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a rollout payload")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut payload = CodexPayload::default();
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "type" => payload.kind = Some(map.next_value::<Value>()?),
+                "id" => payload.id = Some(map.next_value::<Value>()?),
+                "model" => payload.model = Some(map.next_value::<Value>()?),
+                "model_name" => payload.model_name = Some(map.next_value::<Value>()?),
+                "role" => payload.role = Some(map.next_value::<Value>()?),
+                "total_token_usage" => {
+                    payload.total_token_usage = Some(map.next_value::<TokenUsageValue>()?)
+                }
+                "last_token_usage" => {
+                    payload.last_token_usage = Some(map.next_value::<TokenUsageValue>()?)
+                }
+                "model_info" => payload.model_info = Some(map.next_value::<ModelInfoValue>()?),
+                "info" => payload.info = Some(map.next_value::<TokenInfoValue>()?),
+                _ => {
+                    map.next_value::<ValidatedIgnoredAny>()?;
+                }
+            }
+        }
+        Ok(PayloadValue::Object(payload))
+    }
+
+    non_object_methods!(PayloadValue::Other);
+}
+
+#[derive(Default)]
+struct CodexPayload {
+    kind: Option<Value>,
+    id: Option<Value>,
+    model: Option<Value>,
+    model_name: Option<Value>,
+    role: Option<Value>,
+    total_token_usage: Option<TokenUsageValue>,
+    last_token_usage: Option<TokenUsageValue>,
+    model_info: Option<ModelInfoValue>,
+    info: Option<TokenInfoValue>,
+}
+
+enum ModelInfoValue {
+    Object { slug: Option<Value> },
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for ModelInfoValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(ModelInfoVisitor)
+    }
+}
+
+struct ModelInfoVisitor;
+
+impl<'de> serde::de::Visitor<'de> for ModelInfoVisitor {
+    type Value = ModelInfoValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("model information")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut slug = None;
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            if key.as_ref() == "slug" {
+                slug = Some(map.next_value::<Value>()?);
+            } else {
+                map.next_value::<ValidatedIgnoredAny>()?;
+            }
+        }
+        Ok(ModelInfoValue::Object { slug })
+    }
+
+    non_object_methods!(ModelInfoValue::Other);
+}
+
+enum TokenInfoValue {
+    Object {
+        total_token_usage: Option<TokenUsageValue>,
+        last_token_usage: Option<TokenUsageValue>,
+    },
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for TokenInfoValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(TokenInfoVisitor)
+    }
+}
+
+struct TokenInfoVisitor;
+
+impl<'de> serde::de::Visitor<'de> for TokenInfoVisitor {
+    type Value = TokenInfoValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("token information")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut total_token_usage = None;
+        let mut last_token_usage = None;
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "total_token_usage" => {
+                    total_token_usage = Some(map.next_value::<TokenUsageValue>()?)
+                }
+                "last_token_usage" => last_token_usage = Some(map.next_value::<TokenUsageValue>()?),
+                _ => {
+                    map.next_value::<ValidatedIgnoredAny>()?;
+                }
+            }
+        }
+        Ok(TokenInfoValue::Object {
+            total_token_usage,
+            last_token_usage,
+        })
+    }
+
+    non_object_methods!(TokenInfoValue::Other);
 }
 
 /// Snapshot of usage json for replay-key hashing.
@@ -159,16 +417,58 @@ fn snapshot_json(t: &RawCounts) -> String {
     )
 }
 
-fn read_session_file(
-    file: &str,
-    events: &mut Vec<UsageEvent>,
-    skipped: &mut Vec<String>,
-    warnings: &mut Vec<ReaderWarning>,
-    seen_replay_keys: &mut std::collections::HashSet<String>,
-) {
-    let lines = match read_jsonl_lines(file, skipped, warnings) {
-        Some(l) => l,
-        None => return,
+struct FilePending {
+    replay_key: String,
+    timestamp: String,
+    index: usize,
+    tokens: RawCounts,
+    turn: bool,
+    model: String,
+}
+
+struct CodexFileParse {
+    part: ReaderResult,
+    readable: bool,
+    session_id: String,
+    model: Option<String>,
+    pre_context_keys: Vec<String>,
+    pending: Vec<FilePending>,
+    file_replay_keys: Vec<String>,
+}
+
+/// Parse one rollout file independently of replay state. Replay keys from
+/// earlier files affect only whether rows are counted or emitted, never the
+/// cumulative token state, so the merge can apply first-file-wins replay
+/// semantics deterministically afterward.
+fn parse_session_file(file: &str) -> CodexFileParse {
+    let mut skipped = Vec::new();
+    let mut warnings = Vec::new();
+    macro_rules! unreadable_file {
+        () => {{
+            skipped.clear();
+            warnings.clear();
+            warnings.push(ReaderWarning {
+                message: format!("skipping unreadable file {file}\n"),
+            });
+            skipped.push(file.to_owned());
+            return CodexFileParse {
+                part: ReaderResult {
+                    events: Vec::new(),
+                    skipped,
+                    warnings,
+                },
+                readable: false,
+                session_id: String::new(),
+                model: None,
+                pre_context_keys: Vec::new(),
+                pending: Vec::new(),
+                file_replay_keys: Vec::new(),
+            };
+        }};
+    }
+    let handle = match File::open(file) {
+        Ok(handle) => handle,
+        Err(_) => unreadable_file!(),
     };
     let fallback_timestamp = file_mtime_iso(file);
     let mut session_id = {
@@ -178,35 +478,64 @@ fn read_session_file(
     let mut model: Option<String> = None;
     let mut previous: Option<RawCounts> = None;
     let mut after_user_input = false;
-    let mut pre_context_events = 0usize;
-    let mut pending: Vec<Pending> = Vec::new();
+    let mut pre_context_keys = Vec::new();
+    let mut pending: Vec<FilePending> = Vec::new();
     let mut file_replay_keys: Vec<String> = Vec::new();
 
-    for line in &lines {
-        let value = &line.value;
-        if !is_record(value) {
+    let mut reader = ByteLines::new(handle);
+    let mut index = 0usize;
+    loop {
+        let raw_bytes = match reader.next_line() {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => break,
+            Err(_) => unreadable_file!(),
+        };
+        let text = match std::str::from_utf8(raw_bytes) {
+            Ok(text) => text,
+            Err(_) => unreadable_file!(),
+        };
+        let line_index = index;
+        index += 1;
+        let raw = text.trim();
+        if raw.is_empty() {
             continue;
         }
-        let payload = match value.get("payload") {
-            Some(p) if is_record(p) => p,
+        let value = match serde_json::from_str::<LineValue>(raw) {
+            Ok(LineValue::Object(value)) => value,
+            Ok(LineValue::NonObject) => continue,
+            Err(_) => {
+                let loc = format!("{file}:{}", line_index + 1);
+                warnings.push(ReaderWarning {
+                    message: format!("skipping malformed line {loc}\n"),
+                });
+                skipped.push(loc);
+                continue;
+            }
+        };
+        let value = &value;
+        let payload = match &value.payload {
+            Some(PayloadValue::Object(payload)) => payload,
             _ => continue,
         };
-        if value.get("type").and_then(Value::as_str) == Some("session_meta") {
-            session_id = payload.get("id").and_then(as_string).unwrap_or(session_id);
+        if value_str(&value.kind) == Some("session_meta") {
+            session_id = payload
+                .id
+                .as_ref()
+                .and_then(as_string)
+                .unwrap_or(session_id);
             continue;
         }
-        if value.get("type").and_then(Value::as_str) == Some("turn_context") {
-            let model_info = payload.get("model_info");
+        if value_str(&value.kind) == Some("turn_context") {
+            let slug = match &payload.model_info {
+                Some(ModelInfoValue::Object { slug: Some(slug) }) => as_string(slug),
+                _ => None,
+            };
             let resolved = payload
-                .get("model")
+                .model
+                .as_ref()
                 .and_then(as_string)
-                .or_else(|| payload.get("model_name").and_then(as_string))
-                .or_else(|| {
-                    model_info
-                        .filter(|m| is_record(m))
-                        .and_then(|m| m.get("slug"))
-                        .and_then(as_string)
-                })
+                .or_else(|| payload.model_name.as_ref().and_then(as_string))
+                .or(slug)
                 .or_else(|| model.clone());
             model = resolved;
             continue;
@@ -215,23 +544,23 @@ fn read_session_file(
             after_user_input = true;
             continue;
         }
-        if value.get("type").and_then(Value::as_str) != Some("event_msg")
-            || payload.get("type").and_then(Value::as_str) != Some("token_count")
+        if value_str(&value.kind) != Some("event_msg")
+            || value_str(&payload.kind) != Some("token_count")
         {
             continue;
         }
-        let (totals, last) = token_count_usage(payload);
+        let (totals, last) = token_count_payload_usage(payload);
         if totals.is_none() && last.is_none() {
             continue;
         }
         let timestamp = value
-            .get("timestamp")
+            .timestamp
+            .as_ref()
             .and_then(as_string)
             .unwrap_or_else(|| fallback_timestamp.clone());
         let snap = totals.as_ref().or(last.as_ref()).expect("one is some");
         let replay_key = format!("{timestamp}:{}", snapshot_json(snap));
-        let is_replay = seen_replay_keys.contains(&replay_key);
-        file_replay_keys.push(replay_key);
+        file_replay_keys.push(replay_key.clone());
 
         let stale = match (&totals, &previous) {
             (Some(t), Some(p)) => same_counts(t, p),
@@ -259,12 +588,13 @@ fn read_session_file(
         if let Some(t) = totals {
             previous = Some(t);
         }
-        if !is_replay && let Some(t) = tokens {
+        if let Some(t) = tokens {
             match &model {
-                None => pre_context_events += 1,
-                Some(m) => pending.push(Pending {
+                None => pre_context_keys.push(replay_key),
+                Some(m) => pending.push(FilePending {
+                    replay_key,
                     timestamp,
-                    index: line.index,
+                    index: line_index,
                     tokens: t,
                     turn: after_user_input,
                     model: m.clone(),
@@ -274,13 +604,46 @@ fn read_session_file(
         after_user_input = false;
     }
 
-    if model.is_none() {
+    CodexFileParse {
+        part: ReaderResult {
+            events: Vec::new(),
+            skipped,
+            warnings,
+        },
+        readable: true,
+        session_id,
+        model,
+        pre_context_keys,
+        pending,
+        file_replay_keys,
+    }
+}
+
+fn merge_session_file(
+    file: &str,
+    parsed: CodexFileParse,
+    events: &mut Vec<UsageEvent>,
+    skipped: &mut Vec<String>,
+    warnings: &mut Vec<ReaderWarning>,
+    seen_replay_keys: &mut std::collections::HashSet<String>,
+) {
+    skipped.extend(parsed.part.skipped);
+    warnings.extend(parsed.part.warnings);
+    if !parsed.readable {
+        return;
+    }
+    if parsed.model.is_none() {
         warnings.push(ReaderWarning {
             message: format!("codex session without turn_context model: {file}\n"),
         });
         skipped.push(file.to_owned());
         return;
     }
+    let pre_context_events = parsed
+        .pre_context_keys
+        .iter()
+        .filter(|key| !seen_replay_keys.contains(*key))
+        .count();
     if pre_context_events > 0 {
         warnings.push(ReaderWarning {
             message: format!(
@@ -288,10 +651,15 @@ fn read_session_file(
             ),
         });
     }
+    let pending: Vec<_> = parsed
+        .pending
+        .into_iter()
+        .filter(|item| !seen_replay_keys.contains(&item.replay_key))
+        .collect();
     if pending.is_empty() {
         return;
     }
-    for key in file_replay_keys {
+    for key in parsed.file_replay_keys {
         seen_replay_keys.insert(key);
     }
     for item in pending {
@@ -299,7 +667,7 @@ fn read_session_file(
         events.push(UsageEvent {
             harness: "codex".to_owned(),
             timestamp: item.timestamp,
-            session_id: session_id.clone(),
+            session_id: parsed.session_id.clone(),
             message_id: format!("{file}:{}", item.index),
             turn: item.turn,
             subagent: false,
@@ -322,27 +690,34 @@ fn read_session_file(
 
 /// Read all codex usage events from the given root.
 pub fn read_codex(root: &Path) -> ReaderResult {
+    let mut files = Vec::new();
+    for sub in ["sessions", "archived_sessions"] {
+        let dir = root.join(sub);
+        if dir_exists(&dir) {
+            files.extend(list_files(&dir, |name| {
+                name.starts_with("rollout-") && name.ends_with(".jsonl")
+            }));
+        }
+    }
+    let chunks = map_chunks(&files, |chunk| {
+        chunk
+            .iter()
+            .map(|file| parse_session_file(file))
+            .collect::<Vec<_>>()
+    });
     let mut events: Vec<UsageEvent> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     let mut warnings: Vec<ReaderWarning> = Vec::new();
     let mut seen_replay_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for sub in ["sessions", "archived_sessions"] {
-        let dir = root.join(sub);
-        if !dir_exists(&dir) {
-            continue;
-        }
-        let files = list_files(&dir, |name| {
-            name.starts_with("rollout-") && name.ends_with(".jsonl")
-        });
-        for file in files {
-            read_session_file(
-                &file,
-                &mut events,
-                &mut skipped,
-                &mut warnings,
-                &mut seen_replay_keys,
-            );
-        }
+    for (file, parsed) in files.iter().zip(chunks.into_iter().flatten()) {
+        merge_session_file(
+            file,
+            parsed,
+            &mut events,
+            &mut skipped,
+            &mut warnings,
+            &mut seen_replay_keys,
+        );
     }
     ReaderResult {
         events,

@@ -6,7 +6,7 @@ use serde_json::Value;
 use super::reader::{Reader, ReaderContext};
 use super::shared::{
     ReaderResult, ReaderWarning, as_string, dir_exists, file_stem_name, finite_number, is_record,
-    list_files, normalize_workspace, parent_dir_name, read_json,
+    list_files, map_chunks, normalize_workspace, parent_dir_name, read_json,
 };
 use super::sqlite_store::{
     ParsedValue, SqliteMessageStoreOptions, open_readonly, read_sqlite_message_store, table_columns,
@@ -301,6 +301,73 @@ fn parse_message(
     }
 }
 
+struct JsonSessionRead {
+    events: Vec<UsageEvent>,
+    skipped: Vec<String>,
+    warnings: Vec<ReaderWarning>,
+}
+
+fn read_json_session(
+    session_id: &str,
+    files: &[String],
+    harness: &str,
+    scan: &SessionScan,
+) -> JsonSessionRead {
+    let mut events = Vec::new();
+    let mut skipped = Vec::new();
+    let mut warnings = Vec::new();
+    let mut messages: Vec<Message> = Vec::new();
+    for file in files {
+        let raw = match read_json(file) {
+            Some(r) => r,
+            None => {
+                warnings.push(ReaderWarning {
+                    message: format!("skipping unreadable {harness} message {file}\n"),
+                });
+                skipped.push(file.clone());
+                continue;
+            }
+        };
+        let subagent = scan.subagents.get(session_id).copied().unwrap_or(false);
+        let result = parse_message(
+            &raw,
+            harness,
+            session_id,
+            subagent,
+            scan.meta.get(session_id),
+            None,
+        );
+        if result.malformed {
+            skipped.push(file.clone());
+            warnings.push(ReaderWarning {
+                message: format!("skipping malformed {harness} message {file}\n"),
+            });
+        } else if let Some(message) = result.message {
+            messages.push(message);
+        }
+    }
+    messages.sort_by(|a, b| {
+        a.created
+            .partial_cmp(&b.created)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut prev_was_user = false;
+    for message in messages {
+        let role = message.role.clone();
+        if let Some(mut event) = message.event {
+            event.turn = prev_was_user;
+            events.push(event);
+        }
+        prev_was_user = role == "user";
+    }
+    JsonSessionRead {
+        events,
+        skipped,
+        warnings,
+    }
+}
+
 fn read_json_store(root: &Path, harness: &str) -> ReaderResult {
     let mut events: Vec<UsageEvent> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
@@ -329,53 +396,18 @@ fn read_json_store(root: &Path, harness: &str) -> ReaderResult {
         }
         by_session.entry(session_id).or_default().push(file);
     }
-    for session_id in &order {
-        let files = &by_session[session_id];
-        let mut messages: Vec<Message> = Vec::new();
-        for file in files {
-            let raw = match read_json(file) {
-                Some(r) => r,
-                None => {
-                    warnings.push(ReaderWarning {
-                        message: format!("skipping unreadable {harness} message {file}\n"),
-                    });
-                    skipped.push(file.clone());
-                    continue;
-                }
-            };
-            let subagent = scan.subagents.get(session_id).copied().unwrap_or(false);
-            let result = parse_message(
-                &raw,
-                harness,
-                session_id,
-                subagent,
-                scan.meta.get(session_id),
-                None,
-            );
-            if result.malformed {
-                skipped.push(file.clone());
-                warnings.push(ReaderWarning {
-                    message: format!("skipping malformed {harness} message {file}\n"),
-                });
-            } else if let Some(message) = result.message {
-                messages.push(message);
-            }
-        }
-        messages.sort_by(|a, b| {
-            a.created
-                .partial_cmp(&b.created)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        let mut prev_was_user = false;
-        for message in messages {
-            let role = message.role.clone();
-            if let Some(mut event) = message.event {
-                event.turn = prev_was_user;
-                events.push(event);
-            }
-            prev_was_user = role == "user";
-        }
+    let parts = map_chunks(&order, |chunk| {
+        chunk
+            .iter()
+            .map(|session_id| {
+                read_json_session(session_id, &by_session[session_id], harness, &scan)
+            })
+            .collect::<Vec<_>>()
+    });
+    for part in parts.into_iter().flatten() {
+        events.extend(part.events);
+        skipped.extend(part.skipped);
+        warnings.extend(part.warnings);
     }
     ReaderResult {
         events,

@@ -1,14 +1,15 @@
 use std::collections::HashSet;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use super::reader::{Reader, ReaderContext};
 use super::shared::{
-    JsonlLine, ReaderResult, ReaderWarning, as_string, file_mtime_iso, finite_number, is_record,
-    list_files, read_chunked, read_jsonl_lines,
+    ByteLines, ReaderResult, ReaderWarning, as_string, file_mtime_iso, finite_number, list_files,
+    non_object_methods, read_chunked,
 };
-use crate::types::{TokenCounts, UsageEvent};
+use crate::types::{TokenCounts, UsageEvent, ValidatedIgnoredAny};
 
 /// The pi reader wired into the harness registry.
 pub struct PiReader;
@@ -243,38 +244,254 @@ fn read_pi_root_into(
     }
 }
 
+fn value_str(value: &Option<Value>) -> Option<&str> {
+    value.as_ref().and_then(Value::as_str)
+}
+
+enum PiLineValue {
+    Object(PiLine),
+    NonObject,
+}
+
+impl<'de> serde::Deserialize<'de> for PiLineValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(PiLineVisitor)
+    }
+}
+
+struct PiLineVisitor;
+
+impl<'de> serde::de::Visitor<'de> for PiLineVisitor {
+    type Value = PiLineValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a pi transcript line")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut line = PiLine::default();
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "type" => line.kind = Some(map.next_value::<Value>()?),
+                "id" => line.id = Some(map.next_value::<Value>()?),
+                "timestamp" => line.timestamp = Some(map.next_value::<Value>()?),
+                "rlmDepth" => line.rlm_depth = Some(map.next_value::<Value>()?),
+                "message" => line.message = Some(map.next_value::<PiMessageValue>()?),
+                _ => {
+                    map.next_value::<ValidatedIgnoredAny>()?;
+                }
+            }
+        }
+        Ok(PiLineValue::Object(line))
+    }
+
+    non_object_methods!(PiLineValue::NonObject);
+}
+
+#[derive(Default)]
+struct PiLine {
+    kind: Option<Value>,
+    id: Option<Value>,
+    timestamp: Option<Value>,
+    rlm_depth: Option<Value>,
+    message: Option<PiMessageValue>,
+}
+
+enum PiMessageValue {
+    Object(PiMessage),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for PiMessageValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(PiMessageVisitor)
+    }
+}
+
+struct PiMessageVisitor;
+
+impl<'de> serde::de::Visitor<'de> for PiMessageVisitor {
+    type Value = PiMessageValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a pi message")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut message = PiMessage::default();
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "role" => message.role = Some(map.next_value::<Value>()?),
+                "model" => message.model = Some(map.next_value::<Value>()?),
+                "usage" => message.usage = Some(map.next_value::<PiUsageValue>()?),
+                _ => {
+                    map.next_value::<ValidatedIgnoredAny>()?;
+                }
+            }
+        }
+        Ok(PiMessageValue::Object(message))
+    }
+
+    non_object_methods!(PiMessageValue::Other);
+}
+
+#[derive(Default)]
+struct PiMessage {
+    role: Option<Value>,
+    model: Option<Value>,
+    usage: Option<PiUsageValue>,
+}
+
+enum PiUsageValue {
+    Object(PiUsage),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for PiUsageValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(PiUsageVisitor)
+    }
+}
+
+struct PiUsageVisitor;
+
+impl<'de> serde::de::Visitor<'de> for PiUsageVisitor {
+    type Value = PiUsageValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("pi usage")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut usage = PiUsage::default();
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            match key.as_ref() {
+                "input" => usage.input = Some(map.next_value::<Value>()?),
+                "output" => usage.output = Some(map.next_value::<Value>()?),
+                "cacheRead" => usage.cache_read = Some(map.next_value::<Value>()?),
+                "cacheWrite" => usage.cache_write = Some(map.next_value::<Value>()?),
+                "cacheWrite1h" => usage.cache_write1h = Some(map.next_value::<Value>()?),
+                "reasoning" => usage.reasoning = Some(map.next_value::<Value>()?),
+                _ => {
+                    map.next_value::<ValidatedIgnoredAny>()?;
+                }
+            }
+        }
+        Ok(PiUsageValue::Object(usage))
+    }
+
+    non_object_methods!(PiUsageValue::Other);
+}
+
+#[derive(Default)]
+struct PiUsage {
+    input: Option<Value>,
+    output: Option<Value>,
+    cache_read: Option<Value>,
+    cache_write: Option<Value>,
+    cache_write1h: Option<Value>,
+    reasoning: Option<Value>,
+}
+
+fn usage_number(value: &Option<Value>) -> Option<f64> {
+    value.as_ref().and_then(finite_number)
+}
+
 fn read_pi_file(
     file: &str,
     harness: &str,
     skipped: &mut Vec<String>,
     warnings: &mut Vec<ReaderWarning>,
 ) -> Vec<UsageEvent> {
-    let lines = match read_jsonl_lines(file, skipped, warnings) {
-        Some(l) => l,
-        None => return Vec::new(),
+    let skipped_len = skipped.len();
+    let warnings_len = warnings.len();
+    macro_rules! unreadable_file {
+        () => {{
+            skipped.truncate(skipped_len);
+            warnings.truncate(warnings_len);
+            warnings.push(ReaderWarning {
+                message: format!("skipping unreadable file {file}\n"),
+            });
+            skipped.push(file.to_owned());
+            return Vec::new();
+        }};
+    }
+    let handle = match File::open(file) {
+        Ok(handle) => handle,
+        Err(_) => unreadable_file!(),
     };
+    let mut reader = ByteLines::new(handle);
     let mut events = Vec::new();
     let mut session_id: Option<String> = None;
     let mut subagent = false;
     let mut previous_was_user = false;
-    for JsonlLine { index, value } in &lines {
-        if !is_record(value) {
+    let mut malformed_usage = Vec::new();
+    let mut index = 0usize;
+    loop {
+        let raw_bytes = match reader.next_line() {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => break,
+            Err(_) => unreadable_file!(),
+        };
+        let text = match std::str::from_utf8(raw_bytes) {
+            Ok(text) => text,
+            Err(_) => unreadable_file!(),
+        };
+        let line_index = index;
+        index += 1;
+        let raw = text.trim();
+        if raw.is_empty() {
             continue;
         }
-        let line_type = value.get("type").and_then(Value::as_str);
+        let value = match serde_json::from_str::<PiLineValue>(raw) {
+            Ok(PiLineValue::Object(value)) => value,
+            Ok(PiLineValue::NonObject) => continue,
+            Err(_) => {
+                let loc = format!("{file}:{}", line_index + 1);
+                warnings.push(ReaderWarning {
+                    message: format!("skipping malformed line {loc}\n"),
+                });
+                skipped.push(loc);
+                continue;
+            }
+        };
+        let line_type = value_str(&value.kind);
         if line_type == Some("session") {
-            session_id = value.get("id").and_then(as_string);
-            subagent = value.get("rlmDepth").and_then(finite_number).unwrap_or(0.0) > 0.0;
+            session_id = value.id.as_ref().and_then(as_string);
+            subagent = value
+                .rlm_depth
+                .as_ref()
+                .and_then(finite_number)
+                .unwrap_or(0.0)
+                > 0.0;
             continue;
         }
         if line_type != Some("message") {
             continue;
         }
-        let message = match value.get("message") {
-            Some(m) if is_record(m) => m,
+        let message = match &value.message {
+            Some(PiMessageValue::Object(message)) => message,
             _ => continue,
         };
-        let role = message.get("role").and_then(Value::as_str);
+        let role = value_str(&message.role);
         if role == Some("user") {
             previous_was_user = true;
             continue;
@@ -282,29 +499,21 @@ fn read_pi_file(
         if role != Some("assistant") {
             continue;
         }
-        let usage = message.get("usage");
-        let model = message.get("model").and_then(as_string);
-        let id = value.get("id").and_then(as_string);
-        let usage_rec = usage.filter(|u| is_record(u));
-        let input = usage_rec
-            .and_then(|u| u.get("input"))
-            .and_then(finite_number);
-        let output = usage_rec
-            .and_then(|u| u.get("output"))
-            .and_then(finite_number);
-        let cache_read = usage_rec
-            .and_then(|u| u.get("cacheRead"))
-            .and_then(finite_number);
-        let cache_write = usage_rec
-            .and_then(|u| u.get("cacheWrite"))
-            .and_then(finite_number);
-        let reasoning = usage_rec
-            .and_then(|u| u.get("reasoning"))
-            .and_then(finite_number)
+        let usage = match &message.usage {
+            Some(PiUsageValue::Object(usage)) => Some(usage),
+            _ => None,
+        };
+        let model = message.model.as_ref().and_then(as_string);
+        let id = value.id.as_ref().and_then(as_string);
+        let input = usage.and_then(|u| usage_number(&u.input));
+        let output = usage.and_then(|u| usage_number(&u.output));
+        let cache_read = usage.and_then(|u| usage_number(&u.cache_read));
+        let cache_write = usage.and_then(|u| usage_number(&u.cache_write));
+        let reasoning = usage
+            .and_then(|u| usage_number(&u.reasoning))
             .unwrap_or(0.0);
-        let cache_write1h = usage_rec
-            .and_then(|u| u.get("cacheWrite1h"))
-            .and_then(finite_number)
+        let cache_write1h = usage
+            .and_then(|u| usage_number(&u.cache_write1h))
             .map(|n| n.max(0.0) as u64);
 
         let (model, id, input, output, cache_read, cache_write) =
@@ -313,11 +522,7 @@ fn read_pi_file(
                     (m, i, inp, out, cr, cw)
                 }
                 _ => {
-                    let location = format!("{file}:{}", index + 1);
-                    skipped.push(location.clone());
-                    warnings.push(ReaderWarning {
-                        message: format!("skipping malformed {harness} usage {location}\n"),
-                    });
+                    malformed_usage.push(format!("{file}:{}", line_index + 1));
                     previous_was_user = false;
                     continue;
                 }
@@ -326,7 +531,8 @@ fn read_pi_file(
         let event = UsageEvent {
             harness: harness.to_owned(),
             timestamp: value
-                .get("timestamp")
+                .timestamp
+                .as_ref()
                 .and_then(as_string)
                 .unwrap_or_else(|| file_mtime_iso(file)),
             session_id: session_id.clone().unwrap_or_else(|| file.to_owned()),
@@ -349,6 +555,12 @@ fn read_pi_file(
         };
         previous_was_user = false;
         events.push(event);
+    }
+    for location in malformed_usage {
+        skipped.push(location.clone());
+        warnings.push(ReaderWarning {
+            message: format!("skipping malformed {harness} usage {location}\n"),
+        });
     }
     events
 }

@@ -310,10 +310,12 @@ impl Pricing {
         let mut groups: Vec<Option<EventGroup>> = (0..grouped.len()).map(|_| None).collect();
 
         for (event, &bucket_idx) in events.iter().zip(&bucket_of) {
+            if !lookups.contains_key(&event.model) {
+                lookups.insert(event.model.clone(), self.lookup_model(&event.model));
+            }
             let lookup = lookups
-                .entry(event.model.clone())
-                .or_insert_with(|| self.lookup_model(&event.model))
-                .clone();
+                .get(&event.model)
+                .expect("model lookup inserted above");
 
             let group = groups[bucket_idx].get_or_insert_with(|| EventGroup {
                 usd: 0.0,
@@ -344,7 +346,7 @@ impl Pricing {
                         PricingMode::Calculate => calculated,
                     };
                     if group.hit.is_none() {
-                        group.hit = Some(hit);
+                        group.hit = Some(hit.clone());
                     }
                 }
                 PriceLookup::Miss(miss) => {

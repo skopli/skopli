@@ -12,6 +12,7 @@ description = "Read, roll up, and price AI coding-agent session logs stored on t
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+memchr = { workspace = true }
 walkdir = { workspace = true }
 jiff = { workspace = true }
 rusqlite = { workspace = true }
